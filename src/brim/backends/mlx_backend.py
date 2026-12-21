@@ -191,8 +191,13 @@ class MlxBackend:
                 fatal=True,
             ) from exc
         temp = request.temperature if request.temperature is not None else 0.0
+        # Mode B re-check fix 5: pinned make_sampler() returns greedy only
+        # for temp == 0; with temp > 0 it evaluates 0 < top_p < 1.0, so an
+        # omitted top_p must mean "no nucleus filtering" (1.0) — passing
+        # None raises TypeError, surfaced as a spurious sampler_error.
+        top_p = 1.0 if request.top_p is None else request.top_p
         try:
-            return make_sampler(temp, request.top_p)
+            return make_sampler(temp, top_p)
         except Exception as exc:
             raise BackendFailure(
                 "sampler creation failed", code="sampler_error"

@@ -153,6 +153,7 @@ def _available_memory_from(libc: ctypes.CDLL) -> int | None:
     ``restype = c_size_t`` ctypes truncates the value to a C int on
     64-bit platforms."""
     probe = libc.os_proc_available_memory
+    probe.argtypes = []  # explicit: takes no arguments
     probe.restype = ctypes.c_size_t
     value = probe()
     return int(value) if value > 0 else None

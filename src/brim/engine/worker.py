@@ -273,8 +273,14 @@ class Engine:
                 except asyncio.QueueFull:
                     try:
                         session.outbound.get_nowait()  # discard one delta
-                    except asyncio.QueueEmpty:  # pragma: no cover
-                        return
+                    except asyncio.QueueEmpty:
+                        # Empty: the next put attempt can only succeed.
+                        pass
+            # Mode B re-check fix 2: enqueue definitively failed — set the
+            # event-loop-owned flag so the consumer route ends the stream
+            # (never guessed from ``finalized``, which is set before this
+            # callback runs and therefore races a heartbeat tick).
+            session.terminal_delivery_failed = True
             logger.error(
                 "terminal event undeliverable for session %s", session.id
             )

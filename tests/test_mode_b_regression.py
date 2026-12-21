@@ -752,3 +752,128 @@ def test_run_stock_captures_final_text_segment(monkeypatch):
     assert samples[0]["output_text"] == "mid FINAL"
     assert samples[0]["output_text"].endswith("FINAL")
     assert samples[0]["generation_tokens"] == 8
+
+
+# -- re-check fix 1 (top_p), fix 2 (terminal race), fix 3 (required bound) ----
+
+
+def test_mlx_sampler_omitted_top_p_normalized_to_one(monkeypatch):
+    """Re-check fix 5: ``temperature > 0`` with omitted ``top_p`` must call
+    ``make_sampler(0.7, 1.0)`` — never raise TypeError/sampler_error."""
+    backend, record, _gen = _make_mlx_backend(
+        monkeypatch,
+        responses=[
+            _Resp(text="hi", finish_reason="stop", generation_tokens=1)
+        ],
+    )
+    events = list(backend.stream(_request(max_tokens=4, temperature=0.7)))
+    assert record["sampler_args"] == (0.7, 1.0)  # omitted top_p -> 1.0
+    assert record["stream_kwargs"]["sampler"] is not None
+    assert isinstance(events[-1], Completion)
+
+
+def test_session_requires_positive_outbound_maxsize():
+    """Re-check fix 3: the queue bound is a required, positive int — a
+    Session can never exist unbounded or with a nonpositive maxsize."""
+    from brim.engine.session import Session
+
+    with pytest.raises(ValueError):
+        Session(
+            id="s-zero", request=_request(), stream=False, outbound_maxsize=0
+        )
+    with pytest.raises(ValueError):
+        Session(
+            id="s-neg", request=_request(), stream=False, outbound_maxsize=-3
+        )
+    # Required: constructing without it fails.
+    with pytest.raises(TypeError):
+        Session(id="s-missing", request=_request(), stream=False)
+    # And a valid bound still works.
+    ok = Session(
+        id="s-ok", request=_request(), stream=False, outbound_maxsize=4
+    )
+    assert ok.outbound.maxsize == 4
+
+
+def test_heartbeat_before_pending_terminal_still_delivers_error(
+    loop_thread, make_engine
+):
+    """Re-check fix 2 (the race): a session is finalized while the terminal
+    error callback is still pending on the loop, and a heartbeat fires
+    first — the real consumption loop must still deliver the error. The
+    old ``finalized and outbound.empty()`` check ended the stream right
+    at the first heartbeat and dropped the sole error event."""
+    from brim.engine.worker import Metrics
+    from brim.server.app import _consume_events
+
+    engine, _ = make_engine(
+        session_buffer_events=4, heartbeat_seconds=0.05
+    )
+    session = engine.create_session(_request(max_tokens=4), stream=False)
+    # Worker side has finalized (e.g. _finalize_failed ran) but the
+    # terminal callback has not been scheduled yet — the exact window the
+    # old check raced.
+    session.finalize(SessionState.FAILED)
+    error = EngineErrorEvent(
+        message="boom",
+        error_type="backend_error",
+        code="mock_midthread",
+        session_id=session.id,
+    )
+
+    async def scenario():
+        gen = _consume_events(session, engine.config, Metrics())
+        # 1. Heartbeat fires first: finalized + empty queue + no flag —
+        #    the stream must NOT end here.
+        first = await gen.__anext__()
+        assert first is None  # heartbeat tick
+        # 2. Only now is the terminal callback scheduled (the pending
+        #    delivery the old check never waited for).
+        engine._emit_terminal(session, error)
+        return await gen.__anext__()
+
+    delivered = loop_thread.run(scenario(), timeout=10.0)
+    assert isinstance(delivered, EngineErrorEvent)
+    assert delivered.code == "mock_midthread"
+    assert delivered.session_id == session.id
+
+
+def test_consume_ends_after_definitive_terminal_delivery_failure(
+    loop_thread, make_engine
+):
+    """Re-check fix 2 (the flag): when enqueue fails even after the
+    displacement retries, the event-loop-owned terminal_delivery_failed
+    flag is set and the consumption loop ends the stream instead of
+    heartbeating forever."""
+    from brim.engine.worker import Metrics
+    from brim.server.app import _consume_events
+
+    engine, _ = make_engine(
+        session_buffer_events=4, heartbeat_seconds=0.05
+    )
+    session = engine.create_session(_request(max_tokens=4), stream=False)
+    # Make enqueue fail after all retries. Unreachable single-threaded
+    # otherwise (a displacement always frees room), so this exercises the
+    # documented failure branch directly.
+    def _never(_event):
+        raise asyncio.QueueFull
+
+    session.outbound.put_nowait = _never  # type: ignore[method-assign]
+
+    engine._emit_terminal(
+        session,
+        EngineErrorEvent(
+            message="boom",
+            error_type="backend_error",
+            code="mock_midthread",
+            session_id=session.id,
+        ),
+    )
+    assert wait_until(lambda: session.terminal_delivery_failed)
+
+    async def scenario():
+        gen = _consume_events(session, engine.config, Metrics())
+        with pytest.raises(StopAsyncIteration):
+            await gen.__anext__()
+
+    loop_thread.run(scenario(), timeout=10.0)

@@ -86,9 +86,17 @@ class Session:
 
     # Outbound, bounded event queue (created on the event loop thread).
     # The bound comes from config.session_buffer_events via the engine's
-    # production factory (Mode B fix 1: never an unbounded default).
-    outbound_maxsize: int | None = None
+    # production factory (Mode B re-check fix 3): required and positive —
+    # a Session can never exist with an unbounded or invalid queue.
+    outbound_maxsize: int = field(kw_only=True)
     outbound: asyncio.Queue = field(init=False)
+    # Event-loop-owned (Mode B re-check fix 2): set inside
+    # Engine._emit_terminal's _put() ONLY when the terminal event could
+    # not be enqueued after the displacement retries. The consumer route
+    # ends the stream on (terminal_delivery_failed and empty queue) —
+    # checking ``finalized`` instead raced the pending delivery callback
+    # and could drop the sole error event.
+    terminal_delivery_failed: bool = False
     # Worker-side backpressure gate (Addendum A3): the route sets it after
     # each successful get(); the worker waits on it with short timeouts.
     space_available: threading.Event = field(default_factory=threading.Event)
@@ -110,6 +118,13 @@ class Session:
     cleanups: int = 0
 
     def __post_init__(self) -> None:
+        # Mode B re-check fix 3: reject invalid bounds at construction —
+        # never an unbounded (None) or nonpositive queue.
+        if self.outbound_maxsize <= 0:
+            raise ValueError(
+                "outbound_maxsize must be a positive int, got "
+                f"{self.outbound_maxsize!r}"
+            )
         self.outbound = asyncio.Queue(maxsize=self.outbound_maxsize)
         self.space_available.set()
 

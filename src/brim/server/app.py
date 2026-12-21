@@ -58,6 +58,46 @@ class SessionConsumed(Exception):
         self.event = event
 
 
+async def _consume_events(session: Session, config: BrimConfig, metrics):
+    """Shared consumption loop: yields outbound events.
+
+    Sets the worker's space-available gate after every get; stops on
+    terminal events; records TTFT once. Module-level (not a create_app
+    closure) so the terminal-delivery contract is deterministically
+    testable (Mode B re-check fix 2).
+    """
+    while True:
+        try:
+            event = await asyncio.wait_for(
+                session.outbound.get(), timeout=config.heartbeat_seconds
+            )
+        except asyncio.TimeoutError:
+            if session.cancelled:
+                # Cancelled with a full queue (no terminal event could be
+                # delivered): end the stream instead of heartbeating
+                # forever.
+                return
+            if session.terminal_delivery_failed and session.outbound.empty():
+                # Mode B re-check fix 2: the event-loop-owned flag is set
+                # only when _emit_terminal definitively failed to enqueue
+                # after its retries — no race with a pending delivery
+                # callback. (The previous ``finalized and empty`` check
+                # fired while the callback was still pending and dropped
+                # the sole error event.)
+                break
+            yield None  # heartbeat tick
+            continue
+        session.space_available.set()
+        if session.first_token_at is None and isinstance(event, ContentDelta):
+            session.first_token_at = time.monotonic()
+            ttft = session.ttft_seconds()
+            if ttft is not None:
+                metrics.observe_ttft(ttft)
+        yield event
+        if isinstance(event, (Completion, EngineErrorEvent)):
+            return
+
+
 def _build_backend(config: BrimConfig):
     if config.backend == "mock":
         return MockBackend(context_limit=config.max_context_tokens)
@@ -113,43 +153,10 @@ def create_app(
             watcher.cancel()
         return result
 
-    async def _consume(session: Session):
-        """Shared consumption loop: yields outbound events.
-
-        Sets the worker's space-available gate after every get; stops on
-        terminal events; records TTFT once.
-        """
-        while True:
-            try:
-                event = await asyncio.wait_for(
-                    session.outbound.get(), timeout=config.heartbeat_seconds
-                )
-            except asyncio.TimeoutError:
-                if session.cancelled:
-                    # Cancelled with a full queue (no terminal event could be
-                    # delivered): end the stream instead of heartbeating
-                    # forever.
-                    return
-                if session.finalized and session.outbound.empty():
-                    # Defensive (Mode B fix 3): the terminal event was lost
-                    # — end the stream rather than heartbeat forever.
-                    return
-                yield None  # heartbeat tick
-                continue
-            session.space_available.set()
-            if session.first_token_at is None and isinstance(event, ContentDelta):
-                session.first_token_at = time.monotonic()
-                ttft = session.ttft_seconds()
-                if ttft is not None:
-                    metrics.observe_ttft(ttft)
-            yield event
-            if isinstance(event, (Completion, EngineErrorEvent)):
-                return
-
     async def _consume_all(session: Session) -> tuple[str, str, Completion]:
         """Non-streaming consumption; raises SessionConsumed on error."""
         text_parts: list[str] = []
-        async for event in _consume(session):
+        async for event in _consume_events(session, config, metrics):
             if event is None:
                 continue
             if isinstance(event, ContentDelta):
@@ -350,7 +357,7 @@ def create_app(
         yield sse.role_chunk(chunk_id, model)
         watcher = asyncio.create_task(_watch_disconnect(request, session))
         try:
-            async for event in _consume(session):
+            async for event in _consume_events(session, config, metrics):
                 if event is None:
                     if await request.is_disconnected():
                         session.cancel()
