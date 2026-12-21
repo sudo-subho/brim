@@ -25,9 +25,73 @@ _THERMAL_STATES = {
     3: "critical",
 }
 
-# sysctl("vm.swapusage") -> "total = X, used = Y, free = Z" (bytes as "M/G").
-_SYSCTL_SWAPUSAGE = 0  # kern.osversion-style top-level id; constants below:
+# sysctl("vm.swapusage") -> struct xsw_usage (CTL_VM, VM_SWAPUSAGE).
 _VM_SWAPUSAGE_MIB = (2, 5)  # CTL_VM, VM_SWAPUSAGE
+
+
+class _SwapUsage(ctypes.Structure):
+    """``struct xsw_usage`` — swap usage in BYTES (Mode B fix 8)."""
+
+    _fields_ = [
+        ("xsu_total", ctypes.c_uint64),
+        ("xsu_avail", ctypes.c_uint64),
+        ("xsu_used", ctypes.c_uint64),
+        ("xsu_pagesize", ctypes.c_uint32),
+        ("xsu_encrypted", ctypes.c_int),
+    ]
+
+
+def _swap_used_bytes(usage: _SwapUsage) -> int:
+    """``xsw_usage.xsu_used`` is already bytes — no pagesize multiply
+    (Mode B fix 8: the old code inflated swap usage by the page size)."""
+    return int(usage.xsu_used)
+
+
+# Exact XNU ``vm_statistics64_data_t`` layout (Mode B fix 6), verified
+# against apple-oss-distributions/xnu osfmk/mach/vm_statistics.h:
+#   natural_t free/active/inactive/wire (uint32 x4),
+#   uint64 x9 (zero_fill, reactivations, pageins, pageouts, faults,
+#              cow_faults, lookups, hits, purges),
+#   natural_t purgeable/speculative (uint32 x2),
+#   uint64 x4 (decompressions, compressions, swapins, swapouts),
+#   natural_t compressor_page/throttled/external/internal (uint32 x4),
+#   uint64 total_uncompressed_pages_in_compressor,
+#   uint64 swapped_count (rev2).
+# The C struct carries __attribute__((aligned(8))); ctypes reproduces the
+# same 8-byte alignment for the embedded uint64s -> sizeof == 160 bytes,
+# i.e. HOST_VM_INFO64_COUNT == 40 (the count is in natural_t units).
+class _VmStatistics64Data(ctypes.Structure):
+    _fields_ = [
+        ("free_count", ctypes.c_uint32),
+        ("active_count", ctypes.c_uint32),
+        ("inactive_count", ctypes.c_uint32),
+        ("wire_count", ctypes.c_uint32),
+        ("zero_fill_count", ctypes.c_uint64),
+        ("reactivations_count", ctypes.c_uint64),
+        ("pageins_count", ctypes.c_uint64),
+        ("pageouts_count", ctypes.c_uint64),
+        ("faults_count", ctypes.c_uint64),
+        ("cow_faults_count", ctypes.c_uint64),
+        ("lookups_count", ctypes.c_uint64),
+        ("hits_count", ctypes.c_uint64),
+        ("purges_count", ctypes.c_uint64),
+        ("purgeable_count", ctypes.c_uint32),
+        ("speculative_count", ctypes.c_uint32),
+        ("decompressions_count", ctypes.c_uint64),
+        ("compressions_count", ctypes.c_uint64),
+        ("swapins_count", ctypes.c_uint64),
+        ("swapouts_count", ctypes.c_uint64),
+        ("compressor_page_count", ctypes.c_uint32),
+        ("throttled_count", ctypes.c_uint32),
+        ("external_page_count", ctypes.c_uint32),
+        ("internal_page_count", ctypes.c_uint32),
+        ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+        ("swapped_count", ctypes.c_uint64),
+    ]
+
+
+_HOST_VM_INFO64_COUNT = ctypes.sizeof(_VmStatistics64Data) // 4
+_HOST_VM_INFO64 = 4  # mach host flavor for host_statistics64()
 
 
 def _sysctl_swapusage() -> int | None:
@@ -37,14 +101,6 @@ def _sysctl_swapusage() -> int | None:
     except OSError:
         return None
     mib = (ctypes.c_int * 2)(*_VM_SWAPUSAGE_MIB)
-    class _SwapUsage(ctypes.Structure):
-        _fields_ = [
-            ("xsu_total", ctypes.c_uint64),
-            ("xsu_avail", ctypes.c_uint64),
-            ("xsu_used", ctypes.c_uint64),
-            ("xsu_pagesize", ctypes.c_uint32),
-            ("xsu_encrypted", ctypes.c_boolean),
-        ]
     usage = _SwapUsage()
     size = ctypes.c_size_t(ctypes.sizeof(usage))
     result = libc.sysctl(
@@ -52,7 +108,7 @@ def _sysctl_swapusage() -> int | None:
     )
     if result != 0:
         return None
-    return int(usage.xsu_used * usage.xsu_pagesize)
+    return _swap_used_bytes(usage)
 
 
 def _mach_vm_stats() -> tuple[int | None, int | None]:
@@ -62,46 +118,63 @@ def _mach_vm_stats() -> tuple[int | None, int | None]:
     except OSError:
         return None, None
 
-    class _VmStat(ctypes.Structure):
-        _fields_ = [
-            ("free", ctypes.c_uint32),
-            ("active", ctypes.c_uint32),
-            ("inactive", ctypes.c_uint32),
-            ("speculative", ctypes.c_uint32),
-            ("wired", ctypes.c_uint32),
-            ("purgeable", ctypes.c_uint32),
-            ("faults", ctypes.c_uint32),
-            ("copy", ctypes.c_uint32),
-            ("zero_fill", ctypes.c_uint32),
-            ("reactivate", ctypes.c_uint32),
-            ("purge", ctypes.c_uint32),
-        ]
-
-    class _HostVMInfo64(ctypes.Structure):
-        _fields_ = [("host_vm_info_rev1", _VmStat)]
-
-    vm_stats = _HostVMInfo64()
-    count = ctypes.c_uint32(ctypes.sizeof(vm_stats) // 4)
+    vm_stats = _VmStatistics64Data()
+    count = ctypes.c_uint32(_HOST_VM_INFO64_COUNT)
     host_port = libc.mach_host_self()
-    # HOST_VM_INFO64 = 4
-    if libc.host_statistics64(
-        host_port, 4, ctypes.byref(vm_stats), ctypes.byref(count)
-    ) != 0:
+    try:
+        libc.host_statistics64.argtypes = [
+            ctypes.c_uint,  # mach_port_t host
+            ctypes.c_int,  # host_flavor_t flavor
+            ctypes.c_void_p,  # host_info64_t info
+            ctypes.POINTER(ctypes.c_uint32),  # mach_msg_type_number_t *count
+        ]
+    except AttributeError:  # pragma: no cover - defensive
+        pass
+    if (
+        libc.host_statistics64(
+            host_port,
+            _HOST_VM_INFO64,
+            ctypes.byref(vm_stats),
+            ctypes.byref(count),
+        )
+        != 0
+    ):
         return None, None
     pagesize = ctypes.c_uint32()
     if libc.host_page_size(host_port, ctypes.byref(pagesize)) != 0:
         return None, None
-    wired = int(vm_stats.host_vm_info_rev1.wired) * int(pagesize.value)
+    wired = int(vm_stats.wire_count) * int(pagesize.value)
     return wired, int(pagesize.value)
+
+
+def _available_memory_from(libc: ctypes.CDLL) -> int | None:
+    """Call ``os_proc_available_memory()`` with an explicit 64-bit return
+    ABI (Mode B fix 6): the C prototype returns ``size_t``; without
+    ``restype = c_size_t`` ctypes truncates the value to a C int on
+    64-bit platforms."""
+    probe = libc.os_proc_available_memory
+    probe.restype = ctypes.c_size_t
+    value = probe()
+    return int(value) if value > 0 else None
 
 
 def _os_proc_available_memory() -> int | None:
     try:
         libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
-        value = libc.os_proc_available_memory()
-        return int(value) if value > 0 else None
-    except (OSError, AttributeError):
+    except OSError:
         return None
+    try:
+        return _available_memory_from(libc)
+    except AttributeError:
+        return None
+
+
+def _thermal_state_from(foundation) -> str | None:
+    """``NSProcessInfo.processInfo().thermalState()`` — the PyObjC getter
+    call form (Mode B fix 8: ``.thermalState.rawValue`` relied on the raw
+    enum attribute and is not the PyObjC bridged-call convention)."""
+    state = int(foundation.NSProcessInfo.processInfo().thermalState())
+    return _THERMAL_STATES.get(state)
 
 
 def _thermal_state_pyobjc() -> str | None:
@@ -112,11 +185,9 @@ def _thermal_state_pyobjc() -> str | None:
     try:
         import Foundation  # noqa: PLC0415 — the sanctioned PyObjC import site
 
-        state = int(
-            Foundation.NSProcessInfo.processInfo().thermalState.rawValue
-        )
-        return _THERMAL_STATES.get(state)
+        return _thermal_state_from(Foundation)
     except Exception:
+        logger.warning("thermal state probe failed", exc_info=True)
         return None
 
 

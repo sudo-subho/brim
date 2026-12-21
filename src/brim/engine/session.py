@@ -85,7 +85,10 @@ class Session:
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
     # Outbound, bounded event queue (created on the event loop thread).
-    outbound: asyncio.Queue = field(default_factory=asyncio.Queue)
+    # The bound comes from config.session_buffer_events via the engine's
+    # production factory (Mode B fix 1: never an unbounded default).
+    outbound_maxsize: int | None = None
+    outbound: asyncio.Queue = field(init=False)
     # Worker-side backpressure gate (Addendum A3): the route sets it after
     # each successful get(); the worker waits on it with short timeouts.
     space_available: threading.Event = field(default_factory=threading.Event)
@@ -107,6 +110,7 @@ class Session:
     cleanups: int = 0
 
     def __post_init__(self) -> None:
+        self.outbound = asyncio.Queue(maxsize=self.outbound_maxsize)
         self.space_available.set()
 
     # -- state ------------------------------------------------------------

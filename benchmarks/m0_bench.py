@@ -103,10 +103,15 @@ def run_stock(args, fixtures: dict[str, str]) -> list[dict]:
             for response in mlx_lm.stream_generate(
                 model, tokenizer, rendered, max_tokens=args.max_tokens
             ):
+                # Mode B fix 2: the terminal GenerationResponse can carry a
+                # final text segment — capture it BEFORE breaking, matching
+                # MlxBackend.stream(), so no output token is lost.
+                text = getattr(response, "text", "") or ""
+                if text:
+                    text_parts.append(text)
                 if getattr(response, "finish_reason", None) in ("stop", "length"):
                     generation_tokens = response.generation_tokens or 0
                     break
-                text_parts.append(response.text)
             end = _now_ms()
             if run < args.warmup:
                 continue

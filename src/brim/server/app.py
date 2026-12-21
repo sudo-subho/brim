@@ -130,6 +130,10 @@ def create_app(
                     # delivered): end the stream instead of heartbeating
                     # forever.
                     return
+                if session.finalized and session.outbound.empty():
+                    # Defensive (Mode B fix 3): the terminal event was lost
+                    # — end the stream rather than heartbeat forever.
+                    return
                 yield None  # heartbeat tick
                 continue
             session.space_available.set()

@@ -22,7 +22,6 @@ import logging
 import queue
 import threading
 import time
-from typing import Callable
 
 from brim.backends.base import (
     BackendFailure,
@@ -159,7 +158,14 @@ class Engine:
         return self._ingress.qsize() < self.config.max_queued_sessions
 
     def create_session(self, request: ChatMessages, stream: bool) -> Session:
-        session = Session(id=new_session_id(), request=request, stream=stream)
+        """Production session factory (Mode B fix 1): the outbound queue is
+        bounded by ``config.session_buffer_events`` — always."""
+        session = Session(
+            id=new_session_id(),
+            request=request,
+            stream=stream,
+            outbound_maxsize=self.config.session_buffer_events,
+        )
         session.mark(SessionState.ADMITTED)
         self.metrics.inc("sessions_admitted_total")
         return session
@@ -177,10 +183,16 @@ class Engine:
         return session.preflight_future
 
     def stop(self) -> None:
-        """Shutdown sequence (spec §7.6). Called on the loop thread."""
+        """Shutdown sequence (spec §7.6). Called on the loop thread.
+
+        The stop flag is set under ``_state_lock`` so session activation
+        (``_process``) and shutdown synchronize on the same lock: a session
+        either activates before the flag (and gets the grace period) or is
+        skipped atomically (Mode B fix 4).
+        """
         with self._state_lock:
             self._accepting = False
-        self._stop_requested.set()
+            self._stop_requested.set()
 
         # Cancel queued sessions: tombstone + resolve pending preflights 503.
         while True:
@@ -212,7 +224,7 @@ class Engine:
             self.metrics.inc("sessions_cancelled_total")
         session.cancel()
         self._resolve_preflight(session, ShutdownMarker())
-        self._emit_nowait(
+        self._emit_terminal(
             session,
             EngineErrorEvent(
                 message=reason, error_type="shutdown", code="shutting_down",
@@ -240,17 +252,32 @@ class Engine:
             # Loop already closed (brutal teardown): nothing to wake.
             pass
 
-    def _emit_nowait(self, session: Session, event: object) -> None:
-        """Best-effort, non-blocking delivery for terminal error events."""
+    def _emit_terminal(self, session: Session, event: object) -> None:
+        """Guaranteed delivery of the terminal event (Mode B fix 3).
+
+        A full queue never silently drops the terminal error (which would
+        leave the client heartbeating forever): room is made by discarding
+        the oldest queued content event — the stream is ending, so a queued
+        delta is expendable; the terminal event is not. Never blocks the
+        worker or cleanup.
+        """
         loop = self._loop
         if loop is None:
             return
 
         def _put() -> None:
-            try:
-                session.outbound.put_nowait(event)
-            except asyncio.QueueFull:
-                pass  # route is going away; never block cleanup on delivery
+            for _ in range(3):
+                try:
+                    session.outbound.put_nowait(event)
+                    return
+                except asyncio.QueueFull:
+                    try:
+                        session.outbound.get_nowait()  # discard one delta
+                    except asyncio.QueueEmpty:  # pragma: no cover
+                        return
+            logger.error(
+                "terminal event undeliverable for session %s", session.id
+            )
 
         try:
             loop.call_soon_threadsafe(_put)
@@ -317,8 +344,14 @@ class Engine:
                     if stopping and self._ingress.empty():
                         return
                     continue
-                if stopping and not session.finalized and not session.started:
-                    # Shutdown skips queued-before-preflight sessions.
+                # Fresh post-dequeue check (Mode B fix 4): never run a
+                # session that was dequeued after shutdown began. _process
+                # re-checks atomically under the lock.
+                if (
+                    self._stop_requested.is_set()
+                    and not session.finalized
+                    and not session.started
+                ):
                     self._skip_queued(session, "server shutting down")
                     continue
                 self._process(session)
@@ -336,9 +369,24 @@ class Engine:
     # -- session processing (worker thread) --------------------------------
 
     def _process(self, session: Session) -> None:
+        # Activation synchronized with shutdown under the same lock (Mode B
+        # fix 4): either the session activates before the stop flag is set
+        # (and is then visible to stop()'s grace logic together with its
+        # not-done marker), or it is skipped atomically.
         with self._state_lock:
-            self._current = session
-        self._current_done.clear()
+            if (
+                self._stop_requested.is_set()
+                and not session.started
+                and not session.finalized
+            ):
+                skip = True
+            else:
+                skip = False
+                self._current = session
+                self._current_done.clear()
+        if skip:
+            self._skip_queued(session, "server shutting down")
+            return
         try:
             if session.cancelled or session.finalized:
                 self._finalize_cancelled(session)
@@ -351,10 +399,19 @@ class Engine:
             except BackendFailure as exc:
                 self._finalize_failed(session, exc)
                 return
-            except Exception as exc:  # defensive: backend contract violation
+            except Exception:  # defensive: backend contract violation
+                # Sanitized stable message only (Mode B fix 3); the
+                # traceback stays in server-side logs.
+                logger.exception(
+                    "backend preflight error (session %s)", session.id
+                )
                 self._finalize_failed(
                     session,
-                    BackendFailure(f"backend preflight error: {exc}", fatal=False),
+                    BackendFailure(
+                        "backend preflight error",
+                        code="backend_preflight_error",
+                        fatal=False,
+                    ),
                 )
                 return
 
@@ -376,7 +433,7 @@ class Engine:
             with self._state_lock:
                 if self._current is session:
                     self._current = None
-            self._current_done.set()
+                self._current_done.set()
 
     def _generate(self, session: Session) -> None:
         session.mark(SessionState.RUNNING)
@@ -409,8 +466,15 @@ class Engine:
                     break
         except BackendFailure as exc:
             failed = exc
-        except Exception as exc:  # noqa: BLE001 — worker must never die
-            failed = BackendFailure(f"backend stream error: {exc}")
+        except Exception:  # noqa: BLE001 — worker must never die
+            # Sanitized stable message (Mode B fix 3): never leak raw
+            # exception text (model paths, env values) to clients.
+            logger.exception(
+                "unhandled backend stream error (session %s)", session.id
+            )
+            failed = BackendFailure(
+                "backend stream error", code="backend_stream_error"
+            )
         finally:
             # Deterministic generator cleanup on every path.
             try:
@@ -428,13 +492,30 @@ class Engine:
         except Exception:
             self.backend_memory = {}
         if failure is not None:
+            # Spec §6.2 / Mode B fix 7: clear backend scratch after
+            # abnormal termination (cancellation or error).
+            self._abnormal_backend_cleanup()
             self._finalize_failed(session, failure)
             return
         if completed and not session.cancelled:
             if session.finalize(SessionState.DONE):
                 self.metrics.inc("sessions_done_total")
             return
+        self._abnormal_backend_cleanup()
         self._finalize_cancelled(session)
+
+    def _abnormal_backend_cleanup(self) -> None:
+        """Invoke the backend's abnormal-cleanup hook when it provides one
+        (MlxBackend clears the MLX buffer cache here; MockBackend has none).
+        """
+        hook = getattr(self.backend, "clear_cache_after_abnormal_cleanup", None)
+        if hook is None:
+            return
+        try:
+            hook()
+        except Exception:
+            logger.exception("abnormal backend cache cleanup failed")
+            self.metrics.note_cleanup_failure()
 
     def _finalize_cancelled(self, session: Session) -> None:
         if session.finalize(SessionState.CANCELLED):
@@ -442,7 +523,7 @@ class Engine:
         # Wake a route still waiting on preflight (disconnect while queued).
         if session.preflight_future is not None and not session.preflight_future.done():
             self._resolve_preflight(session, CancelledMarker())
-        self._emit_nowait(
+        self._emit_terminal(
             session,
             EngineErrorEvent(
                 message="session cancelled",
@@ -466,7 +547,7 @@ class Engine:
                 session, BackendFailureInfo(failure.message, failure.code)
             )
         # Sanitized message only; details stay in server-side logs.
-        self._emit_nowait(
+        self._emit_terminal(
             session,
             EngineErrorEvent(
                 message=failure.message or "backend failure",

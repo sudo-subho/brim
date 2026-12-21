@@ -8,6 +8,7 @@ entirely (see docs/specs/M0-spine-profiler.md §6.2).
 
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Iterator
 
@@ -21,6 +22,8 @@ from brim.backends.base import (
     PreflightResult,
 )
 from brim.config import BrimConfig
+
+logger = logging.getLogger("brim.mlx")
 
 
 def _render_chat(messages: tuple[tuple[str, str], ...]) -> list[dict[str, str]]:
@@ -76,8 +79,18 @@ class MlxBackend:
         return out
 
     def memory_fields(self) -> dict[str, float]:
-        """Worker-thread-side MLX allocator snapshot (never fabricated)."""
-        return self._memory_snapshot_fields()
+        """Worker-thread-side snapshot (never fabricated).
+
+        Includes the Metal maximum recommended working-set size when the
+        device exposes it (Mode B fix 7: the probe result is exported, not
+        silently kept private).
+        """
+        out = self._memory_snapshot_fields()
+        if self._max_working_set is not None:
+            out["mx_max_recommended_working_set_bytes"] = float(
+                self._max_working_set
+            )
+        return out
 
     def _probe_device_info(self) -> None:
         mx = self._mx
@@ -92,9 +105,7 @@ class MlxBackend:
                 self._max_working_set = int(value)
             else:
                 # Graceful fallback: explicit warning, continue.
-                import logging
-
-                logging.getLogger("brim.mlx").warning(
+                logger.warning(
                     "mx.device_info() did not expose "
                     "'max_recommended_working_set_size'; reporting unavailable"
                 )
@@ -163,18 +174,29 @@ class MlxBackend:
         )
 
     def _make_sampler(self, request: ChatMessages):
-        """Map sampling through the pinned MLX-LM sampler API (0.32.2).
+        """Map sampling through the pinned MLX-LM API (0.32.2).
 
-        Benchmark parity runs use greedy decoding (temperature=0/top_p=None).
+        ``make_sampler`` lives in ``mlx_lm.sample_utils`` (Mode B fix 5).
+        Sampler failures surface explicitly — never a silent greedy
+        fallback that would ignore ``temperature``/``top_p``: a missing
+        module is a fatal pinned-dependency mismatch; a rejected parameter
+        combination is a request-level failure.
         """
-        temp = request.temperature if request.temperature is not None else 0.0
-        top_p = request.top_p
         try:
-            from mlx_lm.sample import make_sampler  # noqa: PLC0415
-
-            return make_sampler(temp, top_p)
-        except Exception:
-            return None
+            from mlx_lm.sample_utils import make_sampler  # noqa: PLC0415
+        except ImportError as exc:
+            raise BackendFailure(
+                "sampler API unavailable in pinned mlx-lm",
+                code="sampler_unavailable",
+                fatal=True,
+            ) from exc
+        temp = request.temperature if request.temperature is not None else 0.0
+        try:
+            return make_sampler(temp, request.top_p)
+        except Exception as exc:
+            raise BackendFailure(
+                "sampler creation failed", code="sampler_error"
+            ) from exc
 
     def stream(
         self, request: ChatMessages
@@ -190,8 +212,15 @@ class MlxBackend:
         gen = mlx_lm.stream_generate(self._model, self._tokenizer, prompt, **kwargs)
         try:
             for response in gen:
+                text = getattr(response, "text", "") or ""
                 finish = getattr(response, "finish_reason", None)
+                # Mode B fix 2: the terminal GenerationResponse can carry a
+                # final text segment — emit it BEFORE the Completion, never
+                # silently truncate.
+                if text:
+                    yield ContentDelta(text=text)
                 if finish in ("stop", "length"):
+                    peak_gb = getattr(response, "peak_memory", None)
                     yield Completion(
                         finish_reason=finish,
                         stats=GenerationStats(
@@ -201,22 +230,28 @@ class MlxBackend:
                             ),
                             prompt_tps=getattr(response, "prompt_tps", None),
                             generation_tps=getattr(response, "generation_tps", None),
-                            # GenerationResponse.peak_memory is process-wide GB.
+                            # GenerationResponse.peak_memory is process-wide
+                            # and in GB: convert to bytes (Mode B fix 7),
+                            # never summed with cache or reported per-request.
                             peak_memory_bytes=(
-                                getattr(response, "peak_memory", None)
+                                int(peak_gb * 1e9) if peak_gb is not None else None
                             ),
                         ),
                     )
                     break
-                text = getattr(response, "text", "")
-                if text:
-                    yield ContentDelta(text=text)
         finally:
             # Deterministic cleanup (spec §6.2): close the live generator so
             # mlx-lm unwinds its wired-limit context and synchronizes its
-            # stream, then release request-local references. The buffer cache
-            # is NOT cleared here — only on close()/abnormal cleanup.
+            # stream, then run a public mx.synchronize() so pending GPU work
+            # is complete before request-local references are released
+            # (Mode B fix 7). The buffer cache is NOT cleared here — only on
+            # close()/abnormal cleanup via the worker's hook.
             gen.close()
+            try:
+                self._mx.synchronize()  # type: ignore[union-attr]
+            except Exception:  # pragma: no cover - defensive
+                logger.debug("mx.synchronize() after stream close failed",
+                             exc_info=True)
 
     def close(self) -> None:
         """Shutdown / abnormal-cleanup path: clear MLX buffer cache."""
