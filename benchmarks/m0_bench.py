@@ -1,0 +1,408 @@
+"""Reproducible M5 benchmark: brim vs stock mlx-lm vs Rapid-MLX (spec §10).
+
+Usage (macOS M5; Debian Linux may run --target brim/rapid only):
+
+    uv run python benchmarks/m0_bench.py --target brim --model ~/.cache/.../qwen3.8-27b-4bit
+    uv run python benchmarks/m0_bench.py --target stock --model <path>
+    uv run python benchmarks/m0_bench.py --target rapid --model <id-exposed-by-rapid>
+
+Defaults implement spec §10.1 (2 warm-ups, 10 measured runs per prompt
+class, 256 output tokens, 20-minute soak). CLI overrides exist for fast M5
+smoke runs (Addendum A4): --runs, --warmup, --max-tokens, --soak-minutes,
+--prompt-classes.
+
+The stock target lazy-imports mlx/mlx_lm only when requested (Addendum A1),
+so this module stays importable on Debian Linux.
+
+Prompt rendering/tokenization is shared with brim's MlxBackend: both use
+`tokenizer.apply_chat_template(messages, add_generation_prompt=True)`
+exactly once — the tokenizer owns BOS insertion, so there is no
+double-BOS drift (Addendum A4).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import platform
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+FIXTURE_DIR = Path(__file__).parent / "prompts" / "m0"
+DEFAULT_PROMPT_CLASSES = "128,2048,7168"
+WARMUP_DEFAULT = 2
+RUNS_DEFAULT = 10
+MAX_TOKENS_DEFAULT = 256
+SOAK_MINUTES_DEFAULT = 20
+
+
+class UserMessage:
+    __slots__ = ("role", "content")
+
+    def __init__(self, content: str) -> None:
+        self.role = "user"
+        self.content = content
+
+
+def load_fixtures(classes: list[int]) -> dict[str, str]:
+    """Map approximate token-class sizes to fixture files."""
+    by_class = {128: "short", 2048: "medium", 7168: "long"}
+    fixtures: dict[str, str] = {}
+    for size in classes:
+        name = by_class.get(size)
+        if name is None:
+            # Approximate: pick the nearest available fixture.
+            name = min(by_class.values(), key=lambda n: abs(size))
+        path = FIXTURE_DIR / f"{name}.txt"
+        if not path.exists():
+            raise SystemExit(f"missing prompt fixture: {path}")
+        fixtures[f"{name}~{size}"] = path.read_text()
+    return fixtures
+
+
+def sha256_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def git_commit(repo: Path) -> str:
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except Exception:
+        return "unknown"
+
+
+def _now_ms() -> float:
+    return time.perf_counter_ns() / 1_000_000
+
+
+# -- stock target (lazy mlx import, Addendum A1) ---------------------------
+
+def run_stock(args, fixtures: dict[str, str]) -> list[dict]:
+    import mlx_lm  # lazy: only for --target stock, on macOS
+
+    model, tokenizer = mlx_lm.load(args.model)
+    samples: list[dict] = []
+    for label, prompt_text in fixtures.items():
+        messages = [{"role": "user", "content": prompt_text}]
+        # Identical rendering to MlxBackend._render_prompt (no double BOS).
+        rendered = tokenizer.apply_chat_template(
+            messages, add_generation_prompt=True, tokenize=False
+        )
+        prompt_tokens = len(tokenizer.encode(rendered))
+        for run in range(args.warmup + args.runs):
+            start = _now_ms()
+            text_parts: list[str] = []
+            generation_tokens = 0
+            for response in mlx_lm.stream_generate(
+                model, tokenizer, rendered, max_tokens=args.max_tokens
+            ):
+                if getattr(response, "finish_reason", None) in ("stop", "length"):
+                    generation_tokens = response.generation_tokens or 0
+                    break
+                text_parts.append(response.text)
+            end = _now_ms()
+            if run < args.warmup:
+                continue
+            samples.append(
+                {
+                    "target": "stock",
+                    "prompt_class": label,
+                    "run": run - args.warmup,
+                    "prompt_tokens": prompt_tokens,
+                    "generation_tokens": generation_tokens,
+                    "ttft_ms": None,
+                    "e2e_ms": end - start,
+                    "gen_tps": generation_tokens / ((end - start) / 1000.0),
+                    "output_text": "".join(text_parts),
+                    "mx_active_bytes": None,
+                    "mx_cache_bytes": None,
+                    "mx_peak_bytes": None,
+                }
+            )
+    return samples
+
+
+# -- brim target (HTTP/SSE) --------------------------------------------------
+
+def run_brim(args, fixtures: dict[str, str]) -> list[dict]:
+    import httpx  # dev dependency; benchmark runs from the repo venv
+
+    url = args.brim_url.rstrip("/")
+    samples: list[dict] = []
+    with httpx.Client(timeout=None) as client:
+        models = client.get(f"{url}/v1/models").json()
+        model_id = models["data"][0]["id"]
+        for label, prompt_text in fixtures.items():
+            payload = {
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt_text}],
+                "max_tokens": args.max_tokens,
+                "temperature": 0.0,
+                "stream": True,
+            }
+            for run in range(args.warmup + args.runs):
+                ttft_ms = None
+                text_parts: list[str] = []
+                generation_tokens = 0
+                start = _now_ms()
+                with client.stream(
+                    "POST", f"{url}/v1/chat/completions", json=payload
+                ) as response:
+                    response.raise_for_status()
+                    for line in response.iter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        data = line[len("data: "):]
+                        if data == "[DONE]":
+                            break
+                        chunk = json.loads(data)
+                        choice = chunk["choices"][0]
+                        delta = choice.get("delta", {})
+                        content = delta.get("content")
+                        if content:
+                            if ttft_ms is None:
+                                ttft_ms = _now_ms() - start
+                            text_parts.append(content)
+                        if choice.get("finish_reason"):
+                            usage = chunk.get("usage") or {}
+                            generation_tokens = (
+                                usage.get("completion_tokens") or 0
+                            )
+                end = _now_ms()
+                if run < args.warmup:
+                    continue
+                samples.append(
+                    {
+                        "target": "brim",
+                        "prompt_class": label,
+                        "run": run - args.warmup,
+                        "prompt_tokens": None,
+                        "generation_tokens": generation_tokens
+                        or len(text_parts),
+                        "ttft_ms": ttft_ms,
+                        "e2e_ms": end - start,
+                        "gen_tps": (generation_tokens or len(text_parts))
+                        / ((end - start) / 1000.0),
+                        "output_text": "".join(text_parts),
+                    }
+                )
+    return samples
+
+
+# -- rapid target (reference only, not a hard gate) --------------------------
+
+def run_rapid(args, fixtures: dict[str, str]) -> list[dict]:
+    import httpx
+
+    url = args.rapid_url.rstrip("/")
+    samples: list[dict] = []
+    with httpx.Client(timeout=None) as client:
+        models = client.get(f"{url}/v1/models").json()
+        model_id = models["data"][0]["id"]
+        for label, prompt_text in fixtures.items():
+            payload = {
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt_text}],
+                "max_tokens": args.max_tokens,
+                "temperature": 0.0,
+                "stream": True,
+            }
+            for run in range(args.warmup + args.runs):
+                ttft_ms = None
+                text_parts: list[str] = []
+                start = _now_ms()
+                with client.stream(
+                    "POST", f"{url}/v1/chat/completions", json=payload
+                ) as response:
+                    response.raise_for_status()
+                    for line in response.iter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        data = line[len("data: "):]
+                        if data == "[DONE]":
+                            break
+                        chunk = json.loads(data)
+                        choice = chunk["choices"][0]
+                        content = choice.get("delta", {}).get("content")
+                        if content and ttft_ms is None:
+                            ttft_ms = _now_ms() - start
+                        if content:
+                            text_parts.append(content)
+                end = _now_ms()
+                if run < args.warmup:
+                    continue
+                samples.append(
+                    {
+                        "target": "rapid",
+                        "prompt_class": label,
+                        "run": run - args.warmup,
+                        "ttft_ms": ttft_ms,
+                        "e2e_ms": end - start,
+                        "gen_tps": len(text_parts) / ((end - start) / 1000.0),
+                        "output_text": "".join(text_parts),
+                        "note": "reference only; sampler/template may differ",
+                    }
+                )
+    return samples
+
+
+def soak(args) -> dict:
+    """Sustained decode soak with telemetry sampled every 5 seconds."""
+    import httpx
+
+    url = args.brim_url.rstrip("/")
+    deadline = time.monotonic() + args.soak_minutes * 60
+    telemetry: list[dict] = []
+    iterations = 0
+    payload = {
+        "model": "soak",
+        "messages": [{"role": "user", "content": "sustained decode soak"}],
+        "max_tokens": args.max_tokens,
+        "stream": False,
+        "temperature": 0.0,
+    }
+    with httpx.Client(timeout=None) as client:
+        while time.monotonic() < deadline:
+            started = time.monotonic()
+            try:
+                client.post(f"{url}/v1/chat/completions", json=payload)
+            except Exception as exc:
+                return {"error": f"soak request failed: {exc}"}
+            iterations += 1
+            telemetry.append(
+                {
+                    "t": round(time.monotonic() - (deadline - args.soak_minutes * 60), 1),
+                    "health": client.get(f"{url}/health").json(),
+                    "metrics": client.get(f"{url}/metrics").text,
+                }
+            )
+            remaining = 5.0 - (time.monotonic() - started)
+            if remaining > 0:
+                time.sleep(remaining)
+    return {"iterations": iterations, "telemetry_samples": len(telemetry)}
+
+
+def summarize(samples: list[dict]) -> dict:
+    by_key: dict[tuple[str, str], list[dict]] = {}
+    for sample in samples:
+        by_key.setdefault((sample["target"], sample["prompt_class"]), []).append(
+            sample
+        )
+    summary: dict = {}
+    for (target, label), runs in sorted(by_key.items()):
+        tps = [s["gen_tps"] for s in runs if s.get("gen_tps")]
+        ttfts = [s["ttft_ms"] for s in runs if s.get("ttft_ms") is not None]
+        entry: dict = {"runs": len(runs)}
+        if tps:
+            entry["gen_tps_median"] = statistics.median(tps)
+            entry["gen_tps_p95"] = (
+                sorted(tps)[min(len(tps) - 1, int(len(tps) * 0.95))]
+            )
+        if ttfts:
+            entry["ttft_ms_median"] = statistics.median(ttfts)
+            entry["ttft_ms_p95"] = sorted(ttfts)[
+                min(len(ttfts) - 1, int(len(ttfts) * 0.95))
+            ]
+        summary[f"{target}/{label}"] = entry
+    return summary
+
+
+def write_reports(out_dir: Path, samples: list[dict], summary: dict, meta: dict,
+                  soak_result: dict) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "samples.json").write_text(
+        json.dumps({"meta": meta, "samples": samples}, indent=2)
+    )
+    lines = ["# brim M0 benchmark report", ""]
+    lines.append(f"- Generated: {meta['timestamp']}")
+    lines.append(f"- Model: {meta['model']}")
+    lines.append(f"- Git commit: {meta['git_commit']}")
+    lines.append(f"- Platform: {meta['platform']}")
+    lines.append(f"- Python: {meta['python']}")
+    lines.append("")
+    lines.append("## Prompt fixtures (sha256)")
+    for name, digest in meta["fixtures"].items():
+        lines.append(f"- `{name}`: `{digest}`")
+    lines.append("")
+    lines.append("## Summary (median / p95)")
+    lines.append("```json")
+    lines.append(json.dumps(summary, indent=2))
+    lines.append("```")
+    lines.append("")
+    lines.append("## Soak")
+    lines.append("```json")
+    lines.append(json.dumps(soak_result if "error" not in soak_result
+                            else soak_result, indent=2, default=str)[:4000])
+    lines.append("```")
+    (out_dir / "report.md").write_text("\n".join(lines))
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", required=True,
+                        choices=["brim", "stock", "rapid"],
+                        help="which target to measure (run sequentially)")
+    parser.add_argument("--model", default=None,
+                        help="cached model path or pinned revision (required "
+                             "for stock; offline, never auto-downloaded)")
+    parser.add_argument("--brim-url", default="http://127.0.0.1:8000")
+    parser.add_argument("--rapid-url", default="http://127.0.0.1:7659")
+    parser.add_argument("--runs", type=int, default=RUNS_DEFAULT,
+                        help="measured runs per prompt class (default 10)")
+    parser.add_argument("--warmup", type=int, default=WARMUP_DEFAULT,
+                        help="discarded warm-up runs (default 2)")
+    parser.add_argument("--max-tokens", type=int, default=MAX_TOKENS_DEFAULT,
+                        help="requested output tokens (default 256)")
+    parser.add_argument("--soak-minutes", type=int, default=SOAK_MINUTES_DEFAULT,
+                        help="sustained decode soak (brim target only)")
+    parser.add_argument("--prompt-classes", default=DEFAULT_PROMPT_CLASSES,
+                        help="comma-separated approximate prompt-token classes")
+    parser.add_argument("--output-dir", default="benchmarks/results/m0")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    classes = [int(c) for c in args.prompt_classes.split(",") if c.strip()]
+    fixtures = load_fixtures(classes)
+    if args.target == "stock" and not args.model:
+        raise SystemExit("--model is required for --target stock")
+    meta = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "model": args.model or "(server-side)",
+        "git_commit": git_commit(Path(__file__).parent.parent),
+        "platform": f"{platform.system()} {platform.machine()}",
+        "python": sys.version.split()[0],
+        "fixtures": {
+            f"{name}.txt": sha256_of(FIXTURE_DIR / f"{name}.txt")
+            for name in ("short", "medium", "long")
+        },
+        "config": {
+            "runs": args.runs, "warmup": args.warmup,
+            "max_tokens": args.max_tokens, "prompt_classes": classes,
+        },
+    }
+    if args.target == "stock":
+        samples = run_stock(args, fixtures)
+    elif args.target == "brim":
+        samples = run_brim(args, fixtures)
+    else:
+        samples = run_rapid(args, fixtures)
+    soak_result: dict = {"skipped": "soak applies to the brim target only"}
+    if args.target == "brim" and args.soak_minutes > 0:
+        soak_result = soak(args)
+    summary = summarize(samples)
+    write_reports(Path(args.output_dir), samples, summary, meta, soak_result)
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

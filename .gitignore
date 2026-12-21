@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environments
+.venv/
+
+# Benchmark outputs (raw samples + reports are kept per-run, not committed)
+benchmarks/results/

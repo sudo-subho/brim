@@ -1,0 +1,64 @@
+"""Configuration validation tests (spec §5)."""
+
+import pytest
+
+from brim.config import BrimConfig, ConfigError
+
+
+def test_defaults_validate():
+    config = BrimConfig()
+    config.validate()
+    assert config.max_active_sessions == 1
+    assert config.max_queued_sessions == 8
+    assert config.default_max_tokens == 512
+
+
+def test_m0_requires_single_active_session():
+    config = BrimConfig(max_active_sessions=2)
+    with pytest.raises(ConfigError):
+        config.validate()
+
+
+def test_nonpositive_queue_sizes_rejected():
+    with pytest.raises(ConfigError):
+        BrimConfig(max_queued_sessions=0).validate()
+    with pytest.raises(ConfigError):
+        BrimConfig(session_buffer_events=0).validate()
+
+
+def test_output_limits_must_be_sane():
+    with pytest.raises(ConfigError):
+        BrimConfig(default_max_tokens=0).validate()
+    with pytest.raises(ConfigError):
+        BrimConfig(max_output_tokens=99999, max_context_tokens=8192).validate()
+    with pytest.raises(ConfigError):
+        BrimConfig(max_context_tokens=0).validate()
+
+
+def test_mlx_backend_requires_model():
+    config = BrimConfig(backend="mlx")
+    with pytest.raises(ConfigError):
+        config.validate()
+    BrimConfig(backend="mlx", model="/cache/qwen3.8-27b-4bit").validate()
+
+
+def test_unknown_backend_rejected():
+    with pytest.raises(ConfigError):
+        BrimConfig(backend="vllm").validate()
+
+
+def test_env_overrides_apply():
+    config = BrimConfig()
+    config.apply_env({"BRIM_PORT": "9001", "BRIM_MAX_QUEUED_SESSIONS": "3"})
+    assert config.port == 9001
+    assert config.max_queued_sessions == 3
+    with pytest.raises(ConfigError):
+        config.apply_env({"BRIM_PORT": "not-a-number"})
+
+
+def test_cli_flags_mapping_exist():
+    from brim.config import SERVE_FLAGS
+
+    assert SERVE_FLAGS["max_queued_sessions"] == "--max-queued-sessions"
+    assert SERVE_FLAGS["shutdown_grace_seconds"] == "--shutdown-grace-seconds"
+    assert len(SERVE_FLAGS) == 14
