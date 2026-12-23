@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from pathlib import Path
 from typing import Iterator
 
 from brim.backends.base import (
@@ -24,6 +25,67 @@ from brim.backends.base import (
 from brim.config import BrimConfig
 
 logger = logging.getLogger("brim.mlx")
+
+# Stage B fix 1: safety headroom on top of raw weight bytes for the
+# pre-load admission check (KV/activation scratch above the shards).
+_ADMISSION_HEADROOM_BYTES = 2 * 1024**3  # 2 GiB
+
+
+def _fmt_gb(num_bytes: float) -> str:
+    return f"{num_bytes / 1024**3:.1f} GiB"
+
+
+def estimate_model_bytes(model_path: str | None) -> int | None:
+    """Total ``.safetensors`` shard bytes under a local model directory.
+
+    Returns None when the path is not a local directory with shards —
+    a hub revision id or a missing dir is not estimable; load handles it.
+    """
+    if not model_path:
+        return None
+    path = Path(model_path)
+    if not path.is_dir():
+        return None
+    total = 0
+    try:
+        for shard in sorted(path.glob("*.safetensors")):
+            total += shard.stat().st_size
+    except OSError:
+        return None
+    return total or None
+
+
+def pre_load_admission(
+    model_bytes: int | None,
+    max_working_set_bytes: int | None,
+    available_bytes: int | None,
+    headroom_bytes: int = _ADMISSION_HEADROOM_BYTES,
+) -> tuple[bool, str | None]:
+    """Stage B fix 1, pure decision: may these weights be allocated?
+
+    Compares shard bytes + safety headroom against the Metal recommended
+    working set and current available memory. Unknown inputs skip their
+    check (guardrails, not fabrication); only a measured violation fails.
+    """
+    if model_bytes is None:
+        return True, None
+    needed = model_bytes + headroom_bytes
+    if (
+        max_working_set_bytes is not None
+        and needed > max_working_set_bytes
+    ):
+        return False, (
+            f"refusing to load: model shards {_fmt_gb(model_bytes)} + "
+            f"headroom {_fmt_gb(headroom_bytes)} exceed the Metal "
+            f"recommended working set {_fmt_gb(max_working_set_bytes)}"
+        )
+    if available_bytes is not None and needed > available_bytes:
+        return False, (
+            f"refusing to load: model shards {_fmt_gb(model_bytes)} + "
+            f"headroom {_fmt_gb(headroom_bytes)} exceed current available "
+            f"memory {_fmt_gb(available_bytes)}"
+        )
+    return True, None
 
 
 def _render_chat(messages: tuple[tuple[str, str], ...]) -> list[dict[str, str]]:
@@ -45,6 +107,8 @@ class MlxBackend:
         self._tokenizer = None
         self._device_info: dict | None = None
         self._max_working_set: int | None = None
+        # Stage B fix 2: the clamped limit actually applied at load time.
+        self._memory_limit_bytes: int | None = None
         self._model_id: str = str(config.model)
         self._lock = threading.Lock()
 
@@ -74,6 +138,12 @@ class MlxBackend:
             )
         try:
             out["mx_peak_bytes"] = float(mx.get_peak_memory())
+        except Exception:
+            pass
+        try:
+            # Stage B fix 2: the effective Metal memory limit as applied
+            # by mx.set_memory_limit() (read back, never assumed).
+            out["mx_memory_limit_bytes"] = float(mx.get_memory_limit())
         except Exception:
             pass
         return out
@@ -119,10 +189,43 @@ class MlxBackend:
 
         self._mx = mx
         self._mlx_lm = mlx_lm
+        # Device info first (Stage B fix 2): the working-set ceiling is
+        # needed by the admission check and the memory-limit clamp below.
+        self._probe_device_info()
+        # Stage B fix 1: pre-load admission BEFORE any Metal allocation —
+        # shard bytes + headroom vs the Metal working set and available
+        # memory. Fail fast with a readable error, never a swap spike.
+        from brim.telemetry.macos_mem import current_available_bytes  # noqa: PLC0415
+
+        ok, reason = pre_load_admission(
+            estimate_model_bytes(self._config.model),
+            self._max_working_set,
+            current_available_bytes(),
+        )
+        if not ok:
+            raise BackendFailure(
+                reason or "memory admission failed",
+                code="memory_admission",
+                fatal=True,
+            )
         # Explicit MLX buffer-cache cap BEFORE model loading (spec §6.2).
         mx.set_cache_limit(self._config.mlx_cache_limit_mb * 1024 * 1024)
+        # Stage B fix 2: Metal memory limit, clamped below the device's
+        # recommended working set, applied before weights load.
+        limit_bytes = int(self._config.mlx_memory_limit_gb * 1024**3)
+        if (
+            self._max_working_set is not None
+            and limit_bytes > self._max_working_set
+        ):
+            logger.warning(
+                "memory limit %s clamped to Metal recommended working set %s",
+                _fmt_gb(limit_bytes),
+                _fmt_gb(self._max_working_set),
+            )
+            limit_bytes = self._max_working_set
+        self._memory_limit_bytes = limit_bytes
+        mx.set_memory_limit(limit_bytes)
         self._model, self._tokenizer = mlx_lm.load(self._config.model)
-        self._probe_device_info()
         if hasattr(self._tokenizer, "chat_template") is False and not (
             getattr(self._tokenizer, "chat_template", None)
         ):
@@ -211,7 +314,13 @@ class MlxBackend:
         mlx_lm = self._mlx_lm
         prompt = self._render_prompt(request)
         sampler = self._make_sampler(request)
-        kwargs: dict = {"max_tokens": request.max_tokens}
+        kwargs: dict = {
+            "max_tokens": request.max_tokens,
+            # Stage B fix 2: chunked prefill step (Decode-Priority 512-tok
+            # Chunked Prefill); flows to generate_step via stream_generate
+            # kwargs in the pinned mlx-lm 0.32.2.
+            "prefill_step_size": self._config.mlx_prefill_step_size,
+        }
         if sampler is not None:
             kwargs["sampler"] = sampler
         gen = mlx_lm.stream_generate(self._model, self._tokenizer, prompt, **kwargs)
@@ -274,6 +383,18 @@ class MlxBackend:
 
     def clear_cache_after_abnormal_cleanup(self) -> None:
         """Invoked by the worker after cancellation/error cleanup."""
+        mx = self._mx
+        try:
+            if mx is not None:
+                mx.synchronize()
+                mx.clear_cache()
+        except Exception:
+            pass
+
+    def clear_cache_if_idle(self) -> None:
+        """Idle path (Stage B fix 2): the worker invokes this once after
+        ``mlx_idle_clear_cache_seconds`` of no active session — releases
+        the buffer cache so idle pages return to the OS."""
         mx = self._mx
         try:
             if mx is not None:

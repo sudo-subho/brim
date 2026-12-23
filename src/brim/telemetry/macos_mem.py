@@ -111,8 +111,11 @@ def _sysctl_swapusage() -> int | None:
     return _swap_used_bytes(usage)
 
 
-def _mach_vm_stats() -> tuple[int | None, int | None]:
-    """host_statistics64 wired memory and pagesize via Mach ctypes."""
+def _host_vm_stats() -> tuple[_VmStatistics64Data | None, int | None]:
+    """One host_statistics64 probe: (raw vm_statistics64 struct, pagesize).
+
+    (None, None) on any probe failure — never fabricated values.
+    """
     try:
         libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
     except OSError:
@@ -143,8 +146,34 @@ def _mach_vm_stats() -> tuple[int | None, int | None]:
     pagesize = ctypes.c_uint32()
     if libc.host_page_size(host_port, ctypes.byref(pagesize)) != 0:
         return None, None
-    wired = int(vm_stats.wire_count) * int(pagesize.value)
-    return wired, int(pagesize.value)
+    return vm_stats, int(pagesize.value)
+
+
+def _mach_vm_stats() -> tuple[int | None, int | None]:
+    """host_statistics64 wired memory and pagesize via Mach ctypes."""
+    vm_stats, pagesize = _host_vm_stats()
+    if vm_stats is None or pagesize is None:
+        return None, None
+    wired = int(vm_stats.wire_count) * int(pagesize)
+    return wired, pagesize
+
+
+def _mach_available_bytes() -> int | None:
+    """Available memory from vm_statistics64 (Stage B fix 3).
+
+    ``(free_count + inactive_count + purgeable_count) * pagesize`` —
+    the Darwin fallback used when ``os_proc_available_memory()``
+    reports 0 (observed on native macOS M5). None on probe failure.
+    """
+    vm_stats, pagesize = _host_vm_stats()
+    if vm_stats is None or pagesize is None:
+        return None
+    available_pages = (
+        int(vm_stats.free_count)
+        + int(vm_stats.inactive_count)
+        + int(vm_stats.purgeable_count)
+    )
+    return available_pages * pagesize
 
 
 def _available_memory_from(libc: ctypes.CDLL) -> int | None:
@@ -168,6 +197,30 @@ def _os_proc_available_memory() -> int | None:
         return _available_memory_from(libc)
     except AttributeError:
         return None
+
+
+def current_available_bytes() -> int | None:
+    """Best-effort available memory for admission decisions (Stage B fix 1/3).
+
+    ``os_proc_available_memory()`` first; when it reports 0/None (observed
+    on native macOS), fall back to vm_statistics64
+    (free + inactive + purgeable) * pagesize. None when both fail or off
+    macOS — never a fabricated zero.
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        value = _os_proc_available_memory()
+    except Exception:
+        logger.debug("os_proc_available_memory probe failed", exc_info=True)
+        value = None
+    if not value:
+        try:
+            value = _mach_available_bytes()
+        except Exception:
+            logger.debug("vm_statistics64 available probe failed", exc_info=True)
+            value = None
+    return value or None
 
 
 def _thermal_state_from(foundation) -> str | None:
@@ -211,7 +264,12 @@ class MacosTelemetry:
         except Exception:
             logger.debug("swap probe failed", exc_info=True)
         try:
+            # Stage B fix 3: os_proc_available_memory() returned 0 on native
+            # macOS — fall back to vm_statistics64 (free + inactive +
+            # purgeable) * pagesize; None when both probes fail.
             available = _os_proc_available_memory()
+            if not available:
+                available = _mach_available_bytes()
             snap.available_bytes = float(available) if available else None
         except Exception:
             logger.debug("available memory probe failed", exc_info=True)
@@ -222,4 +280,4 @@ class MacosTelemetry:
         return snap
 
 
-__all__ = ["MacosTelemetry"]
+__all__ = ["MacosTelemetry", "current_available_bytes"]

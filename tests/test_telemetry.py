@@ -1,8 +1,16 @@
 """Telemetry and metrics tests (checklist items 19, 20)."""
 
+import sys
+
+import pytest
+
 from brim.telemetry.noop import NoopTelemetry
 
 
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="Linux-CI-only: NoopTelemetry reads /proc/meminfo (absent on macOS)",
+)
 def test_linux_telemetry_unknown_not_fabricated_zero():
     snap = NoopTelemetry().snapshot()
     data = snap.json_dict()

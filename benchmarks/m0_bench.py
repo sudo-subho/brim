@@ -84,11 +84,62 @@ def _now_ms() -> float:
 
 # -- stock target (lazy mlx import, Addendum A1) ---------------------------
 
-def run_stock(args, fixtures: dict[str, str]) -> list[dict]:
+def _mx_memory_fields(mx) -> dict[str, float | None]:
+    """Local MLX allocator snapshot for the stock target (Stage B fix 4).
+
+    Never fabricated: a probe failure leaves the field None.
+    """
+    out: dict[str, float | None] = {
+        "mx_active_bytes": None,
+        "mx_cache_bytes": None,
+        "mx_peak_bytes": None,
+    }
+    if mx is None:
+        return out
+    for key, fn_name in (
+        ("mx_active_bytes", "get_active_memory"),
+        ("mx_cache_bytes", "get_cache_memory"),
+        ("mx_peak_bytes", "get_peak_memory"),
+    ):
+        try:
+            out[key] = float(getattr(mx, fn_name)())
+        except Exception:
+            pass
+    return out
+
+
+def _mx_fields_from_metrics(text: str) -> dict[str, float | None]:
+    """Server-side MLX allocator fields from brim's /metrics endpoint
+    (Stage B fix 4): the bench process cannot read the server's MLX
+    allocator directly, so the brim target records what the server
+    exports. Absent fields stay None (never fabricated)."""
+    out: dict[str, float | None] = {
+        "mx_active_bytes": None,
+        "mx_cache_bytes": None,
+        "mx_peak_bytes": None,
+    }
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not parts[0].startswith("brim_mx_"):
+            continue
+        key = parts[0][len("brim_"):]
+        if key in out:
+            try:
+                out[key] = float(parts[1])
+            except ValueError:
+                pass
+    return out
+
+
+def run_stock(args, fixtures: dict[str, str], on_sample=None) -> list[dict]:
+    """``on_sample(sample)`` fires after every MEASURED sample is appended,
+    handing the sample to the caller so incremental flushes see it."""
+    import mlx.core as mx  # lazy: only for --target stock, on macOS
     import mlx_lm  # lazy: only for --target stock, on macOS
 
     model, tokenizer = mlx_lm.load(args.model)
     samples: list[dict] = []
+    total = args.warmup + args.runs
     for label, prompt_text in fixtures.items():
         messages = [{"role": "user", "content": prompt_text}]
         # Identical rendering to MlxBackend._render_prompt (no double BOS).
@@ -96,8 +147,9 @@ def run_stock(args, fixtures: dict[str, str]) -> list[dict]:
             messages, add_generation_prompt=True, tokenize=False
         )
         prompt_tokens = len(tokenizer.encode(rendered))
-        for run in range(args.warmup + args.runs):
+        for run in range(total):
             start = _now_ms()
+            ttft_ms = None
             text_parts: list[str] = []
             generation_tokens = 0
             for response in mlx_lm.stream_generate(
@@ -108,39 +160,45 @@ def run_stock(args, fixtures: dict[str, str]) -> list[dict]:
                 # MlxBackend.stream(), so no output token is lost.
                 text = getattr(response, "text", "") or ""
                 if text:
+                    if ttft_ms is None:
+                        ttft_ms = _now_ms() - start  # Stage B fix 4
                     text_parts.append(text)
                 if getattr(response, "finish_reason", None) in ("stop", "length"):
                     generation_tokens = response.generation_tokens or 0
                     break
             end = _now_ms()
+            # Stage B fix 4: per-run progress, flushed immediately.
+            print(f"[stock] {label} run {run + 1}/{total} done", flush=True)
             if run < args.warmup:
                 continue
-            samples.append(
-                {
-                    "target": "stock",
-                    "prompt_class": label,
-                    "run": run - args.warmup,
-                    "prompt_tokens": prompt_tokens,
-                    "generation_tokens": generation_tokens,
-                    "ttft_ms": None,
-                    "e2e_ms": end - start,
-                    "gen_tps": generation_tokens / ((end - start) / 1000.0),
-                    "output_text": "".join(text_parts),
-                    "mx_active_bytes": None,
-                    "mx_cache_bytes": None,
-                    "mx_peak_bytes": None,
-                }
-            )
+            sample = {
+                "target": "stock",
+                "prompt_class": label,
+                "run": run - args.warmup,
+                "prompt_tokens": prompt_tokens,
+                "generation_tokens": generation_tokens,
+                "ttft_ms": ttft_ms,
+                "e2e_ms": end - start,
+                "gen_tps": generation_tokens / ((end - start) / 1000.0),
+                "output_text": "".join(text_parts),
+                **_mx_memory_fields(mx),
+            }
+            samples.append(sample)
+            # Stage B fix 4: incremental flush — a later Metal OOM on
+            # `long` never discards the `short`/`medium` samples.
+            if on_sample is not None:
+                on_sample(sample)
     return samples
 
 
 # -- brim target (HTTP/SSE) --------------------------------------------------
 
-def run_brim(args, fixtures: dict[str, str]) -> list[dict]:
+def run_brim(args, fixtures: dict[str, str], on_sample=None) -> list[dict]:
     import httpx  # dev dependency; benchmark runs from the repo venv
 
     url = args.brim_url.rstrip("/")
     samples: list[dict] = []
+    total = args.warmup + args.runs
     with httpx.Client(timeout=None) as client:
         models = client.get(f"{url}/v1/models").json()
         model_id = models["data"][0]["id"]
@@ -152,7 +210,7 @@ def run_brim(args, fixtures: dict[str, str]) -> list[dict]:
                 "temperature": 0.0,
                 "stream": True,
             }
-            for run in range(args.warmup + args.runs):
+            for run in range(total):
                 ttft_ms = None
                 text_parts: list[str] = []
                 generation_tokens = 0
@@ -181,33 +239,45 @@ def run_brim(args, fixtures: dict[str, str]) -> list[dict]:
                                 usage.get("completion_tokens") or 0
                             )
                 end = _now_ms()
+                # Stage B fix 4: per-run progress, flushed immediately.
+                print(f"[brim] {label} run {run + 1}/{total} done", flush=True)
                 if run < args.warmup:
                     continue
-                samples.append(
-                    {
-                        "target": "brim",
-                        "prompt_class": label,
-                        "run": run - args.warmup,
-                        "prompt_tokens": None,
-                        "generation_tokens": generation_tokens
-                        or len(text_parts),
-                        "ttft_ms": ttft_ms,
-                        "e2e_ms": end - start,
-                        "gen_tps": (generation_tokens or len(text_parts))
-                        / ((end - start) / 1000.0),
-                        "output_text": "".join(text_parts),
-                    }
+                # Stage B fix 4: server-side MLX allocator fields, read from
+                # the server's own /metrics export (the bench process cannot
+                # read the server's MLX allocator directly).
+                mx_fields = _mx_fields_from_metrics(
+                    client.get(f"{url}/metrics").text
                 )
+                sample = {
+                    "target": "brim",
+                    "prompt_class": label,
+                    "run": run - args.warmup,
+                    "prompt_tokens": None,
+                    "generation_tokens": generation_tokens
+                    or len(text_parts),
+                    "ttft_ms": ttft_ms,
+                    "e2e_ms": end - start,
+                    "gen_tps": (generation_tokens or len(text_parts))
+                    / ((end - start) / 1000.0),
+                    "output_text": "".join(text_parts),
+                    **mx_fields,
+                }
+                samples.append(sample)
+                # Stage B fix 4: incremental flush.
+                if on_sample is not None:
+                    on_sample(sample)
     return samples
 
 
 # -- rapid target (reference only, not a hard gate) --------------------------
 
-def run_rapid(args, fixtures: dict[str, str]) -> list[dict]:
+def run_rapid(args, fixtures: dict[str, str], on_sample=None) -> list[dict]:
     import httpx
 
     url = args.rapid_url.rstrip("/")
     samples: list[dict] = []
+    total = args.warmup + args.runs
     with httpx.Client(timeout=None) as client:
         models = client.get(f"{url}/v1/models").json()
         model_id = models["data"][0]["id"]
@@ -219,7 +289,7 @@ def run_rapid(args, fixtures: dict[str, str]) -> list[dict]:
                 "temperature": 0.0,
                 "stream": True,
             }
-            for run in range(args.warmup + args.runs):
+            for run in range(total):
                 ttft_ms = None
                 text_parts: list[str] = []
                 start = _now_ms()
@@ -241,20 +311,24 @@ def run_rapid(args, fixtures: dict[str, str]) -> list[dict]:
                         if content:
                             text_parts.append(content)
                 end = _now_ms()
+                # Stage B fix 4: per-run progress, flushed immediately.
+                print(f"[rapid] {label} run {run + 1}/{total} done", flush=True)
                 if run < args.warmup:
                     continue
-                samples.append(
-                    {
-                        "target": "rapid",
-                        "prompt_class": label,
-                        "run": run - args.warmup,
-                        "ttft_ms": ttft_ms,
-                        "e2e_ms": end - start,
-                        "gen_tps": len(text_parts) / ((end - start) / 1000.0),
-                        "output_text": "".join(text_parts),
-                        "note": "reference only; sampler/template may differ",
-                    }
-                )
+                sample = {
+                    "target": "rapid",
+                    "prompt_class": label,
+                    "run": run - args.warmup,
+                    "ttft_ms": ttft_ms,
+                    "e2e_ms": end - start,
+                    "gen_tps": len(text_parts) / ((end - start) / 1000.0),
+                    "output_text": "".join(text_parts),
+                    "note": "reference only; sampler/template may differ",
+                }
+                samples.append(sample)
+                # Stage B fix 4: incremental flush.
+                if on_sample is not None:
+                    on_sample(sample)
     return samples
 
 
@@ -319,18 +393,39 @@ def summarize(samples: list[dict]) -> dict:
     return summary
 
 
-def write_reports(out_dir: Path, samples: list[dict], summary: dict, meta: dict,
-                  soak_result: dict) -> None:
+def samples_payload(meta: dict, samples: list[dict]) -> str:
+    return json.dumps({"meta": meta, "samples": samples}, indent=2)
+
+
+def flush_samples(out_dir: Path, target: str, meta: dict,
+                  samples: list[dict]) -> None:
+    """Stage B fix 4: write the partial samples file for ``target``.
+
+    Target-prefixed (`{target}_samples.json`) so sequential targets into
+    one --output-dir never overwrite each other, and rewritten after
+    every completed run so a mid-benchmark crash keeps earlier results.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "samples.json").write_text(
-        json.dumps({"meta": meta, "samples": samples}, indent=2)
+    (out_dir / f"{target}_samples.json").write_text(
+        samples_payload(meta, samples)
     )
+
+
+def write_reports(out_dir: Path, target: str, samples: list[dict],
+                  summary: dict, meta: dict, soak_result: dict,
+                  run_error: str | None = None) -> None:
+    # Stage B fix 4: the final samples write is the same incremental
+    # target-prefixed file, now complete.
+    flush_samples(out_dir, target, meta, samples)
     lines = ["# brim M0 benchmark report", ""]
     lines.append(f"- Generated: {meta['timestamp']}")
+    lines.append(f"- Target: {target}")
     lines.append(f"- Model: {meta['model']}")
     lines.append(f"- Git commit: {meta['git_commit']}")
     lines.append(f"- Platform: {meta['platform']}")
     lines.append(f"- Python: {meta['python']}")
+    if run_error is not None:
+        lines.append(f"- Run error (partial results): {run_error}")
     lines.append("")
     lines.append("## Prompt fixtures (sha256)")
     for name, digest in meta["fixtures"].items():
@@ -346,7 +441,7 @@ def write_reports(out_dir: Path, samples: list[dict], summary: dict, meta: dict,
     lines.append(json.dumps(soak_result if "error" not in soak_result
                             else soak_result, indent=2, default=str)[:4000])
     lines.append("```")
-    (out_dir / "report.md").write_text("\n".join(lines))
+    (out_dir / f"{target}_report.md").write_text("\n".join(lines))
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -394,19 +489,42 @@ def main(argv: list[str] | None = None) -> int:
             "max_tokens": args.max_tokens, "prompt_classes": classes,
         },
     }
-    if args.target == "stock":
-        samples = run_stock(args, fixtures)
-    elif args.target == "brim":
-        samples = run_brim(args, fixtures)
-    else:
-        samples = run_rapid(args, fixtures)
+    out_dir = Path(args.output_dir)
+    samples: list[dict] = []
+
+    # Stage B fix 4: incremental flush after every completed run. The
+    # runner hands each measured sample to this sink, so the samples file
+    # on disk always contains every sample completed so far — even when
+    # the run dies later (e.g. a Metal OOM on `long`).
+    def _flush(sample: dict) -> None:
+        samples.append(sample)
+        flush_samples(out_dir, args.target, meta, samples)
+
+    run_error: str | None = None
+    try:
+        if args.target == "stock":
+            samples = run_stock(args, fixtures, on_sample=_flush)
+        elif args.target == "brim":
+            samples = run_brim(args, fixtures, on_sample=_flush)
+        else:
+            samples = run_rapid(args, fixtures, on_sample=_flush)
+    except Exception as exc:  # noqa: BLE001 — keep partial results
+        # Stage B fix 4: a Metal OOM on `long` must not discard the
+        # already-flushed short/medium samples; report and exit nonzero.
+        run_error = f"{type(exc).__name__}: {exc}"
+        print(
+            f"m0_bench: run failed after {len(samples)} sample(s); "
+            f"partial results kept in {out_dir}: {run_error}",
+            file=sys.stderr, flush=True,
+        )
     soak_result: dict = {"skipped": "soak applies to the brim target only"}
-    if args.target == "brim" and args.soak_minutes > 0:
+    if args.target == "brim" and args.soak_minutes > 0 and run_error is None:
         soak_result = soak(args)
     summary = summarize(samples)
-    write_reports(Path(args.output_dir), samples, summary, meta, soak_result)
+    write_reports(out_dir, args.target, samples, summary, meta, soak_result,
+                  run_error=run_error)
     print(json.dumps(summary, indent=2))
-    return 0
+    return 1 if run_error is not None else 0
 
 
 if __name__ == "__main__":

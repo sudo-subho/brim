@@ -130,6 +130,12 @@ class Engine:
         self.load_error: Exception | None = None
         self.model_info = None  # cached ModelInfo from the worker
 
+        # Stage B fix 2: worker-thread-owned idle tracking for the optional
+        # one-shot mx.synchronize() + mx.clear_cache() after
+        # config.mlx_idle_clear_cache_seconds without a session.
+        self._last_activity = time.monotonic()
+        self._idle_cache_cleared = False
+
     # -- lifecycle ---------------------------------------------------------
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -349,7 +355,12 @@ class Engine:
                 except queue.Empty:
                     if stopping and self._ingress.empty():
                         return
+                    # Stage B fix 2: optional one-shot idle cache clear.
+                    self._maybe_idle_cache_clear()
                     continue
+                # Activity resets the idle window (worker thread only).
+                self._last_activity = time.monotonic()
+                self._idle_cache_cleared = False
                 # Fresh post-dequeue check (Mode B fix 4): never run a
                 # session that was dequeued after shutdown began. _process
                 # re-checks atomically under the lock.
@@ -521,6 +532,30 @@ class Engine:
             hook()
         except Exception:
             logger.exception("abnormal backend cache cleanup failed")
+            self.metrics.note_cleanup_failure()
+
+    def _maybe_idle_cache_clear(self) -> None:
+        """Stage B fix 2: after config.mlx_idle_clear_cache_seconds without
+        a session, run the backend's idle hook ONCE (mx.synchronize() +
+        mx.clear_cache()); the flag resets on the next session. The worker
+        thread is the only writer of both fields.
+        """
+        idle_s = self.config.mlx_idle_clear_cache_seconds
+        if idle_s is None or self._idle_cache_cleared:
+            return
+        if time.monotonic() - self._last_activity < idle_s:
+            return
+        # Set the flag before running the hook: a failing hook must not
+        # turn into a 50 ms retry loop.
+        self._idle_cache_cleared = True
+        hook = getattr(self.backend, "clear_cache_if_idle", None)
+        if hook is None:
+            return
+        try:
+            hook()
+            logger.info("idle cache clear after %.0fs without a session", idle_s)
+        except Exception:
+            logger.exception("idle cache clear failed")
             self.metrics.note_cleanup_failure()
 
     def _finalize_cancelled(self, session: Session) -> None:

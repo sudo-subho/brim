@@ -34,6 +34,10 @@ def test_all_modules_import_without_mlx():
     assert "mlx_lm" not in sys.modules
 
 
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="Linux-CI-only: mlx IS installed on the macOS dev/Stage B machine",
+)
 def test_mlx_absent_from_environment():
     probe = subprocess.run(
         [sys.executable, "-c", "import importlib.util as u; "

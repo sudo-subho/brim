@@ -61,4 +61,10 @@ def test_cli_flags_mapping_exist():
 
     assert SERVE_FLAGS["max_queued_sessions"] == "--max-queued-sessions"
     assert SERVE_FLAGS["shutdown_grace_seconds"] == "--shutdown-grace-seconds"
-    assert len(SERVE_FLAGS) == 14
+    # Stage B fix 2: mlx 0.33.0 memory controls + serve-lock bypass.
+    assert SERVE_FLAGS["mlx_cache_limit_mb"] == "--cache-limit-mb"
+    assert SERVE_FLAGS["mlx_memory_limit_gb"] == "--memory-limit-gb"
+    assert SERVE_FLAGS["mlx_idle_clear_cache_seconds"] == "--idle-clear-cache-s"
+    assert SERVE_FLAGS["mlx_prefill_step_size"] == "--prefill-step-size"
+    assert SERVE_FLAGS["allow_multiple"] == "--allow-multiple"
+    assert len(SERVE_FLAGS) == 18

@@ -235,6 +235,7 @@ def _install_fake_mlx(
         "calls": [],
         "sampler_args": None,
         "stream_kwargs": None,
+        "memory_limit": 0,
     }
     mx = types.ModuleType("mlx")
     core = types.ModuleType("mlx.core")
@@ -242,6 +243,13 @@ def _install_fake_mlx(
 
     def set_cache_limit(n):
         record["calls"].append(("set_cache_limit", n))
+
+    def set_memory_limit(n):  # Stage B fix 2
+        record["calls"].append(("set_memory_limit", n))
+        record["memory_limit"] = n
+
+    def get_memory_limit():  # Stage B fix 2
+        return record["memory_limit"]
 
     def device_info():
         return dict(info)
@@ -263,6 +271,8 @@ def _install_fake_mlx(
 
     for fn in (
         set_cache_limit,
+        set_memory_limit,
+        get_memory_limit,
         device_info,
         get_active_memory,
         get_cache_memory,
@@ -745,6 +755,15 @@ def test_run_stock_captures_final_text_segment(monkeypatch):
 
     mlx_lm.stream_generate = stream_generate
     monkeypatch.setitem(sys.modules, "mlx_lm", mlx_lm)
+    # run_stock also snapshots mlx.core allocator memory (Stage B fix 4).
+    mlx = types.ModuleType("mlx")
+    core = types.ModuleType("mlx.core")
+    core.get_active_memory = lambda: 1_000
+    core.get_cache_memory = lambda: 2_000
+    core.get_peak_memory = lambda: 3_000
+    mlx.core = core
+    monkeypatch.setitem(sys.modules, "mlx", mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", core)
 
     args = SimpleNamespace(model="fake-model", warmup=0, runs=1, max_tokens=8)
     samples = m0.run_stock(args, {"short~128": "prompt text"})
