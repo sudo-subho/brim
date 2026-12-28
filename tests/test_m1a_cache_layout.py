@@ -118,6 +118,39 @@ def test_derive_flat_and_nested_configs_agree(layout):
     assert nested == layout
 
 
+def test_nested_conditional_generation_top_level_model_type_wins():
+    """Stage B fix 1: real Qwen3_5ForConditionalGeneration config.json
+    carries a top-level model_type "qwen3_5" beside a nested
+    text_config.model_type "qwen3_5_text" — the top level must win
+    (the pre-fix merge kept the nested value and rejected the model).
+    Also: Transformers v5 "dtype" (no "torch_dtype") is read."""
+    text = {
+        k: v for k, v in FLAT_CONFIG.items()
+        if k not in ("model_type", "torch_dtype")
+    }
+    text["model_type"] = "qwen3_5_text"
+    cfg = {"model_type": "qwen3_5", "dtype": "bfloat16", "text_config": text}
+    layout = derive_model_layout(
+        cfg, model_id=MODEL_ID, resolved_revision=REVISION
+    )
+    assert layout.model_type == "qwen3_5"
+    assert layout.logits_dtype_bytes == 2  # from top-level "dtype"
+    # The nested model_type must not leak into index derivation either.
+    assert attention_layer_indices(cfg) == attention_layer_indices(FLAT_CONFIG)
+
+
+def test_nested_dtype_without_torch_dtype_is_read():
+    """Stage B fix 1: a Transformers v5 "dtype" inside text_config
+    (with no "torch_dtype" anywhere) is honored."""
+    cfg = nested_config()
+    del cfg["text_config"]["torch_dtype"]
+    cfg["text_config"]["dtype"] = "float32"
+    layout = derive_model_layout(
+        cfg, model_id=MODEL_ID, resolved_revision=REVISION
+    )
+    assert layout.logits_dtype_bytes == 4
+
+
 def test_derive_defaults_head_dim_from_hidden_size():
     config = dict(FLAT_CONFIG)
     del config["head_dim"]

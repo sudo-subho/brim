@@ -58,14 +58,17 @@ ATOL = 1e-5
 
 
 def toy_attention_layout(storage: str, *, group: int = 0) -> AttentionLayout:
-    # GQA: 4 query heads over 2 kv heads; head dims divisible by 4.
+    # GQA: 4 query heads over 2 kv heads. Stage B fix 3 (root cause):
+    # head dims 32 so the k8v4 group size 32 is one the pinned mlx
+    # 0.33.0 mx.quantize supports on Metal (group 4 crashed at the
+    # first page freeze).
     return AttentionLayout(
         layer_index=7,
         storage=storage,
         num_query_heads=4,
         num_kv_heads=2,
-        head_dim_k=8,
-        head_dim_v=8,
+        head_dim_k=32,
+        head_dim_v=32,
         group_size=group,
     )
 
@@ -126,7 +129,7 @@ def stored_dense_kv(pages, group_size):
     return keys, values
 
 
-@pytest.mark.parametrize("storage,group", [("fp16", 0), ("k8v4", 4)])
+@pytest.mark.parametrize("storage,group", [("fp16", 0), ("k8v4", 32)])
 def test_decode_paged_matches_dense(storage, group):
     layout = toy_attention_layout(storage, group=group)
     cache = BrimPagedKVCache(layout, page_size=8, max_tokens=4096)
@@ -153,7 +156,7 @@ def test_decode_paged_matches_dense(storage, group):
     assert bool(mx.allclose(out, expected, rtol=RTOL, atol=ATOL))
 
 
-@pytest.mark.parametrize("storage,group", [("fp16", 0), ("k8v4", 4)])
+@pytest.mark.parametrize("storage,group", [("fp16", 0), ("k8v4", 32)])
 def test_chunked_prefill_paged_matches_dense(storage, group):
     """Chunk 2 (8 tokens) crosses a page boundary at page_size 8."""
     layout = toy_attention_layout(storage, group=group)
@@ -187,7 +190,10 @@ def test_partial_page_and_page_crossing_append():
     cache = BrimPagedKVCache(layout, page_size=4, max_tokens=64)
     totals = [3, 4, 2, 1]
     for i, n in enumerate(totals):
-        k, v = random_kv(300 + i, layout.num_kv_heads, n, 8, 8)
+        k, v = random_kv(
+            300 + i, layout.num_kv_heads, n,
+            layout.head_dim_k, layout.head_dim_v,
+        )
         cache.update_and_fetch(k, v)
     # 3 -> partial; +4 crosses into page 2; +2 partial; +1 partial.
     assert cache.offset == 10
@@ -199,7 +205,10 @@ def test_make_mask_matches_causal_pattern_at_boundaries():
     layout = toy_attention_layout("fp16")
     cache = BrimPagedKVCache(layout, page_size=4, max_tokens=64)
     for i, n in enumerate((1, 3, 4, 5)):
-        k, v = random_kv(400 + i, layout.num_kv_heads, n, 8, 8)
+        k, v = random_kv(
+            400 + i, layout.num_kv_heads, n,
+            layout.head_dim_k, layout.head_dim_v,
+        )
         cache.update_and_fetch(k, v)
     offset = cache.offset
     assert offset == 13
@@ -217,10 +226,13 @@ def test_make_mask_matches_causal_pattern_at_boundaries():
 def test_paged_vs_reference_over_same_pages():
     # The dense reference path dequantizes the very same stored pages:
     # its output must match the online-softmax path closely.
-    layout = toy_attention_layout("k8v4", group=4)
+    layout = toy_attention_layout("k8v4", group=32)
     cache = BrimPagedKVCache(layout, page_size=8, max_tokens=4096)
     for seed, n in enumerate((8, 8, 5), start=200):
-        k, v = random_kv(seed, layout.num_kv_heads, n, 8, 8)
+        k, v = random_kv(
+            seed, layout.num_kv_heads, n,
+            layout.head_dim_k, layout.head_dim_v,
+        )
         cache.update_and_fetch(k, v)
     # Production calling convention: the mask is built PRE-append
     # ([N, offset+N]) and used with the POST-append view, whose logical
@@ -230,26 +242,32 @@ def test_paged_vs_reference_over_same_pages():
         (1, layout.num_query_heads, 5, layout.head_dim_k),
         key=mx.random.key(13),
     ).astype(mx.float16)
-    k, v = random_kv(210, layout.num_kv_heads, 5, 8, 8)
+    k, v = random_kv(
+        210, layout.num_kv_heads, 5,
+        layout.head_dim_k, layout.head_dim_v,
+    )
     view = cache.update_and_fetch(k, v)
     out_paged = paged_attention(
-        queries, view, mask=mask, scale=0.15, storage="k8v4", group_size=4,
+        queries, view, mask=mask, scale=0.15, storage="k8v4", group_size=32,
     )
     out_ref = paged_attention_reference(
-        queries, view, mask=mask, scale=0.15, group_size=4
+        queries, view, mask=mask, scale=0.15, group_size=32
     )
     mx.eval(out_paged, out_ref)
     assert bool(mx.allclose(out_paged, out_ref, rtol=RTOL, atol=ATOL))
 
 
 def test_compiled_decode_matches_eager():
-    layout = toy_attention_layout("k8v4", group=4)
+    layout = toy_attention_layout("k8v4", group=32)
     cache = BrimPagedKVCache(
         layout, page_size=8, max_tokens=4096, compile_enabled=True
     )
     views = []
     for seed, n in enumerate((8, 8, 3), start=500):
-        k, v = random_kv(seed, layout.num_kv_heads, n, 8, 8)
+        k, v = random_kv(
+            seed, layout.num_kv_heads, n,
+            layout.head_dim_k, layout.head_dim_v,
+        )
         views.append(cache.update_and_fetch(k, v))
     queries = mx.random.normal(
         (1, layout.num_query_heads, 1, layout.head_dim_k),
@@ -258,7 +276,7 @@ def test_compiled_decode_matches_eager():
     out = cache.attend(queries, views[-1], mask=None, scale=0.1)
     eager = paged_attention(
         queries, views[-1], mask=None, scale=0.1,
-        storage="k8v4", group_size=4,
+        storage="k8v4", group_size=32,
     )
     mx.eval(out, eager)
     # The compiled path either ran or safely fell back (counted); in

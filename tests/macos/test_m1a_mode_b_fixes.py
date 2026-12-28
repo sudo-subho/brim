@@ -1,7 +1,9 @@
 """Mode B follow-up fixes that need REAL MLX but no model (spec §16).
 
-These run on macOS only (skips cleanly on Debian CI) and are model-free
-and fast: small synthetic caches over the real paged-attention kernels.
+Gated exactly like the other ``tests/macos/`` modules (macOS +
+``BRIM_RUN_M5_TESTS=1``): a bare ``pytest`` run on macOS must never
+import ``mlx`` in-process, or the ``sys.modules`` import-isolation
+tests break (Stage B fix 3).
 
 - fix 5: the compiled one-token decode subgraph actually EXECUTES
   (zero fallbacks) and matches eager numerics.
@@ -12,16 +14,13 @@ and fast: small synthetic caches over the real paged-attention kernels.
 
 from __future__ import annotations
 
-import sys
-
 import pytest
 
-if sys.platform != "darwin":
-    pytest.skip(
-        "macOS-only test (real MLX kernels, no model load): Debian CI "
-        "owns the Tier 1 suites",
-        allow_module_level=True,
-    )
+from tests.macos.conftest import TIER2_ENV, macos_gate
+
+_REASON = macos_gate(env_var=TIER2_ENV, env_label="Tier 2 model-free MLX")
+if _REASON:
+    pytest.skip(_REASON, allow_module_level=True)
 
 import mlx.core as mx  # noqa: E402
 
@@ -33,14 +32,16 @@ ATOL = 1e-5
 
 
 def toy_layout(storage: str, *, group: int = 0) -> AttentionLayout:
-    # GQA: 4 query heads over 2 kv heads; head dims divisible by 4.
+    # GQA: 4 query heads over 2 kv heads. Stage B fix 3: head dims are
+    # 32 so the k8v4 group size 32 is one the pinned mlx 0.33.0
+    # mx.quantize actually supports on Metal (group 4 crashed).
     return AttentionLayout(
         layer_index=3,
         storage=storage,
         num_query_heads=4,
         num_kv_heads=2,
-        head_dim_k=8,
-        head_dim_v=8,
+        head_dim_k=32,
+        head_dim_v=32,
         group_size=group,
     )
 
@@ -59,7 +60,7 @@ def random_kv(seed: int, kv: int, n: int, dk: int, dv: int, dtype):
 
 @pytest.mark.parametrize(
     "storage,group,dtype",
-    [("k8v4", 4, mx.float16), ("fp16", 0, mx.bfloat16)],
+    [("k8v4", 32, mx.float16), ("fp16", 0, mx.bfloat16)],
 )
 def test_compiled_decode_executes_zero_fallback_and_matches_eager(
     storage, group, dtype
@@ -135,19 +136,19 @@ def test_fp16_boundary_tail_is_fp16_from_creation_on_wider_activations():
     # The whole tail, INCLUDING the 5 zero-padding slots, is fp16.
     assert cache._tail_k.dtype == mx.float16
     assert cache._tail_v.dtype == mx.float16
-    assert cache._tail_k.shape == (2, 8, 8)
+    assert cache._tail_k.shape == (2, 8, 32)
     assert bool(mx.all(cache._tail_k[:, 3:, :] == 0))  # padding is real
 
     # A non-fp16 (k8v4) layer's tail keeps the MODEL dtype until the
     # freeze quantizes it — fix 6 must not over-apply.
-    layout48 = toy_layout("k8v4", group=4)
-    cache48 = BrimPagedKVCache(layout48, page_size=8, max_tokens=4096)
+    layout_k8v4 = toy_layout("k8v4", group=32)
+    cache_k8v4 = BrimPagedKVCache(layout_k8v4, page_size=8, max_tokens=4096)
     k48, v48 = random_kv(
-        704, layout48.num_kv_heads, 3,
-        layout48.head_dim_k, layout48.head_dim_v, mx.bfloat16,
+        704, layout_k8v4.num_kv_heads, 3,
+        layout_k8v4.head_dim_k, layout_k8v4.head_dim_v, mx.bfloat16,
     )
-    cache48.update_and_fetch(k48, v48)
-    assert cache48._tail_k.dtype == mx.bfloat16
+    cache_k8v4.update_and_fetch(k48, v48)
+    assert cache_k8v4._tail_k.dtype == mx.bfloat16
 
 
 def test_fp16_boundary_dtype_holds_across_freeze_snapshot_restore():

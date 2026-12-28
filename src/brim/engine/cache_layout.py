@@ -26,6 +26,7 @@ from brim.engine.cache_types import (
 
 __all__ = [
     "PageAddress",
+    "SUPPORTED_QUANT_GROUP_SIZES",
     "append_plan",
     "attention_layer_indices",
     "derive_model_layout",
@@ -39,6 +40,15 @@ __all__ = [
 CACHE_FORMAT_VERSION = 1
 
 _SUPPORTED_MODEL_TYPE = "qwen3_5"
+
+# The only quantization group sizes the pinned ``mlx 0.33.0``
+# ``mx.quantize`` accepts on Metal. Pure-Python constant: the startup
+# config check and the MLX load seam enforce it so an invalid value
+# fails fast instead of crashing at the first page freeze. The layout
+# geometry itself (with_group_size / validate_layout) stays
+# group-agnostic: the memory-ledger byte math is a pure function of
+# the group size and must work for any value.
+SUPPORTED_QUANT_GROUP_SIZES = (32, 64, 128)
 
 # Bytes per element of quantization scales/biases. The pinned
 # mx.quantize returns scales/biases in the input dtype; Qwen3.8-27B-4bit
@@ -59,17 +69,23 @@ def _flatten_text_config(config: Mapping[str, object]) -> dict[str, object]:
 
     Upstream ``ModelArgs`` keeps ``model_type`` at the top level and may
     nest every text-model field under ``text_config``; both shapes are
-    accepted and merged (top-level keys win for ``model_type`` only,
-    text fields come from the nested dict when present).
+    accepted and merged. The TOP-LEVEL ``model_type`` always wins over
+    the nested one: real ``Qwen3_5ForConditionalGeneration``
+    checkpoints carry a top-level ``"qwen3_5"`` beside a nested
+    ``text_config.model_type == "qwen3_5_text"`` (Stage B fix 1).
+    Other text fields come from the nested dict when present.
     """
     if not isinstance(config, Mapping):
         raise CacheLayoutError("model config must be a mapping")
     text = config.get("text_config")
     if isinstance(text, Mapping):
         flat: dict[str, object] = dict(text)
-        # Non-text top-level keys (model_type, torch_dtype, ...) merge in.
+        # Non-text top-level keys (model_type, torch_dtype, dtype, ...)
+        # merge in; model_type OVERWRITES the nested text_config value.
         for key, value in config.items():
-            if key != "text_config" and key not in flat:
+            if key == "text_config":
+                continue
+            if key == "model_type" or key not in flat:
                 flat[key] = value
         return flat
     return dict(config)
@@ -175,7 +191,9 @@ def derive_model_layout(
     conv_dim = key_dim * 2 + value_dim
 
     vocab_size = _require_int(flat, "vocab_size")
-    torch_dtype = flat.get("torch_dtype")
+    # Stage B fix 1: Transformers v5 configs use "dtype" ("bfloat16")
+    # with no "torch_dtype"; read either key.
+    torch_dtype = flat.get("torch_dtype") or flat.get("dtype")
     dtype_name = torch_dtype if isinstance(torch_dtype, str) else "bfloat16"
     logits_dtype_bytes = _DTYPE_BYTES.get(dtype_name)
     if logits_dtype_bytes is None:

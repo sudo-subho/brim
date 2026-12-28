@@ -57,6 +57,7 @@ from brim.backends.mlx_cache import (
     paged_attention_reference,
 )
 from brim.engine.cache_layout import (
+    SUPPORTED_QUANT_GROUP_SIZES,
     derive_model_layout,
     layout_digest,
     validate_layout,
@@ -217,6 +218,15 @@ class BrimQwenAdapter:
         if kv_attention_path not in ("paged", "reference"):
             raise CacheLayoutError(
                 f"unknown kv_attention_path {kv_attention_path!r}"
+            )
+        # Stage B fix 2: the pinned mlx 0.33.0 mx.quantize only accepts
+        # these group sizes; reject at load time (before any cache or
+        # page allocation), not at the first page freeze on Metal.
+        if group_size not in SUPPORTED_QUANT_GROUP_SIZES:
+            raise CacheLayoutError(
+                f"group_size {group_size} is not supported by the pinned "
+                "mlx 0.33.0 mx.quantize: use one of "
+                f"{list(SUPPORTED_QUANT_GROUP_SIZES)}"
             )
         layout = derive_model_layout(
             raw_config,

@@ -13,6 +13,17 @@ def test_defaults_validate():
     assert config.default_max_tokens == 512
 
 
+def test_kv_group_size_must_be_mx_quantize_supported():
+    # Stage B fix 2: the pinned mlx 0.33.0 mx.quantize only accepts
+    # group sizes 32/64/128; anything else fails fast at startup
+    # instead of crashing at the first k8v4 page freeze on Metal.
+    for bad in (0, 4, 8, 16, 256, -1):
+        with pytest.raises(ConfigError, match="mx.quantize"):
+            BrimConfig(kv_group_size=bad).validate()
+    for good in (32, 64, 128):
+        BrimConfig(kv_group_size=good).validate()
+
+
 def test_m0_requires_single_active_session():
     config = BrimConfig(max_active_sessions=2)
     with pytest.raises(ConfigError):

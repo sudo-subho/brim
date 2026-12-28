@@ -67,10 +67,23 @@ def toy_layout_from_config() -> ModelCacheLayout:
     """
     from brim.engine.cache_layout import derive_model_layout
 
+    # Stage B fix 4: the fallback (BRIM_M5_MODEL unset) must carry every
+    # field derive_model_layout requires. Shape mirrors the documented
+    # 64-layer / interval-4 hybrid pattern (16 attention + 48 recurrent).
     raw: dict = {
         "model_type": "qwen3_5",
         "num_hidden_layers": 64,
-        "full_attention_interval": 3,
+        "full_attention_interval": 4,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "hidden_size": 64,
+        "head_dim": 32,
+        "linear_num_value_heads": 6,
+        "linear_num_key_heads": 3,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "vocab_size": 1000,
     }
     model_env = os.environ.get("BRIM_M5_MODEL", "").strip()
     if model_env:
@@ -82,15 +95,18 @@ def toy_layout_from_config() -> ModelCacheLayout:
         raw, model_id="stress/toy", resolved_revision="stress-revision"
     )
     # Shrink every dimension; keep layer indices and storage exactly.
+    # Stage B fix 3 (root cause): head dim 32 / group 32 so k8v4 page
+    # freezes use a group size the pinned mlx 0.33.0 mx.quantize
+    # actually supports on Metal (group 4 crashed).
     attention = tuple(
         AttentionLayout(
             layer_index=a.layer_index,
             storage=a.storage,
             num_query_heads=4,
             num_kv_heads=2,
-            head_dim_k=8,
-            head_dim_v=8,
-            group_size=4,
+            head_dim_k=32,
+            head_dim_v=32,
+            group_size=32,
         )
         for a in derived.attention_layers
     )
@@ -162,7 +178,7 @@ def test_handle_stress_probe():
 
     scheduler = DecodeScheduler()
 
-    kv, dk, dv, hq = 2, 8, 8, 4
+    kv, dk, dv, hq = 2, 32, 32, 4
     vocab = 64
 
     def one_decode_step(step: int) -> mx.array:

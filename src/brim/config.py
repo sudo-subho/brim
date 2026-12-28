@@ -109,8 +109,18 @@ class BrimConfig:
             raise ConfigError("custom_cache_max_tokens must be >= 1")
         if self.kv_page_size_tokens < 1:
             raise ConfigError("kv_page_size_tokens must be >= 1")
-        if self.kv_group_size < 1:
-            raise ConfigError("kv_group_size must be >= 1")
+        # Stage B fix 2: the pinned mlx 0.33.0 mx.quantize only accepts
+        # these group sizes; fail fast at startup instead of crashing at
+        # the first page freeze on Metal. Lazy import: brim.engine.worker
+        # imports this module at module level.
+        from brim.engine.cache_layout import SUPPORTED_QUANT_GROUP_SIZES
+
+        if self.kv_group_size not in SUPPORTED_QUANT_GROUP_SIZES:
+            raise ConfigError(
+                "kv_group_size must be one of "
+                f"{list(SUPPORTED_QUANT_GROUP_SIZES)} (pinned mlx 0.33.0 "
+                f"mx.quantize support), got {self.kv_group_size}"
+            )
         if self.kv_attention_path not in ("paged", "reference"):
             raise ConfigError(
                 "kv_attention_path must be 'paged' or 'reference', got "
