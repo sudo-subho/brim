@@ -1,4 +1,4 @@
-# brim — System Architecture (v1.0)
+# brim — System Architecture (v1.1)
 
 ## 1. High-Level 3-Layer Architecture
 
@@ -144,3 +144,92 @@ brim/
 ├── tests/                         # 100% runnable inside agent-box Debian VM
 └── pyproject.toml                 # uv project (`[macos]` optional extra for mlx)
 ```
+
+---
+
+# Architecture v1.1 Addendum — Cache Ownership, Memory Safety, and Runtime Governance
+
+**Date:** 2026-12-28
+**Status:** Approved (sudo_subho, 2026-12-28)
+**Baseline:** M0 merged to `main`; Architecture v1.0 and the [[brim — Architecture & Decision Log]]
+
+This addendum amends v1.0 for M1a and later milestones; all v1.0 text not modified here remains in force.
+
+## 1. M1a ownership boundary
+
+M1a delivers one active `BS=1` sequence using brim-owned cache and execution paths. Upstream `mlx-lm` remains the weight loader and layer library; brim does not fork it or copy its model files.
+
+Ownership is divided into three seams under `src/brim/backends/`:
+
+1. `mlx_cache.py` owns paged attention storage, FP32 Gated DeltaNet state, model-native convolution state, state enumeration, and RAM snapshots.
+2. `qwen_adapter.py` owns load-time cache construction and per-instance attention wrappers. It reuses upstream projections, norms, RoPE, recurrent kernels, and model-forward logic.
+3. `mlx_engine.py` owns chunked prefill, the one-step asynchronous decode pipeline, cancellation, draining, fork, and restore.
+
+Full attention layers use paged `K8V4` storage except dynamically identified first and last attention layers, which use paged FP16 K/V storage. Recurrent state remains FP32; convolution state initially remains in the model-native activation dtype.
+
+## 2. Numerics and correctness contracts
+
+Three criteria remain separate:
+
+- **State fidelity:** stored pages, recurrent state, convolution state, and snapshot round-trips must be bit-exact.
+- **Implementation correctness:** paged attention is compared with dense attention over the same stored tensors. Restored and uninterrupted generation under identical numerics must produce identical greedy tokens.
+- **Quantization impact:** `K8V4` versus full FP16 KV is an accuracy measurement, not a universal exact-parity promise.
+
+All logical offsets, lengths, page counts, padding, and capacities are plain Python integers. Per-step lazy `mx.array` arithmetic on metadata is forbidden.
+
+Every persistent mutable MLX array is included in cache-state enumeration. Each decode step schedules the next token, log-probs, and complete post-step state together with `mx.async_eval`. Prefill chunks and snapshot boundaries use synchronous full-state evaluation.
+
+## 3. Paged storage and snapshot semantics
+
+Attention storage uses immutable full pages plus one mutable tail page. Page size is independent of logical token position: RoPE always uses the pre-append Python integer offset, including when a prefill chunk crosses or partially fills pages.
+
+"RAM snapshot" means an evaluated, independent copy of live cache tensors. "SSD persistence" is reserved for M2B and is not part of M1a.
+
+A RAM snapshot is valid only at a quiescent token boundary. Every persistent tensor is copied with `mx.asarray(arr, copy=True)`, followed by synchronous evaluation before source storage can be reused. Snapshot aliases, shallow `state` references, and unevaluated copies are invalid.
+
+Sparse snapshots do not imply arbitrary eviction or speculative rollback. Later milestones must explicitly choose among:
+
+- a complete snapshot at the eviction token;
+- replay from the last complete snapshot; or
+- retention of live recurrent state.
+
+## 4. One byte ledger, two controllers
+
+Weights, attention pages, quantization metadata, recurrent state, convolution state, snapshots, page metadata, in-flight decode/prefill workspaces, vision state, and future M2A slots are charged to one byte ledger.
+
+Admission is based on aggregate bytes, not agent count. Four agents do not imply four simultaneous 64K contexts. The 64K budget is derived from the loaded model configuration and must include quantization scales/biases, FP16 boundary layers, page metadata, snapshots, allocator rounding, and in-flight work.
+
+Two controllers have separate responsibilities:
+
+- **Memory controller:** hard admission, queueing or rejection, aggregate cache budgets, snapshot eviction, and safe replay. `mx.clear_cache()` is not an active-memory safety mechanism.
+- **Thermal controller:** speculation depth, prefill size, batch size, and lane shedding, with hysteresis and cooldown.
+
+The M3 speculation rung may be registered in the governor interface but remains inert until M3. Idle cache clearing is cleanup, not a substitute for admission control.
+
+## 5. M1b and M1b+ boundaries
+
+M1b adds cross-request Radix reuse, packed batching, priority lanes, and the production governor. Cache identity must include exact token IDs, model and tokenizer revisions, KV format, positional configuration, and adapters.
+
+If tool-schema canonicalization is retained, it occurs before tokenization, inference uses that same canonical representation, and the canonicalization rule is versioned. Semantically equivalent but token-distinct prompts never share an entry.
+
+Paused background requests are preferred M2B spill candidates, but SSD writes still wait for permitted idle and wear windows; otherwise the state is dropped and later recomputed.
+
+Thinking-cap closing tokens are treated as ordinary generated tokens: they enter the model cache, client stream, and completion-token accounting. Coalesced SSE must preserve exact aggregated text, parser state, and final flush.
+
+M1b+ Cascade/Split-Prefix Attention remains opt-in, single-token decode only, and disabled during multi-token speculative verification.
+
+## 6. M2A and M2B constraints
+
+Apple Silicon remains two physical tiers: unified memory and `F_NOCACHE` NVMe. No artificial RAM-versus-VRAM split is introduced.
+
+The M2A hot LRU has a hard ceiling allocated by the shared byte ledger. The illustrative 10–18 GB range is not a valid default for the 32 GB M5 target.
+
+"Direct-to-slot zero-copy" means no intermediate bounce buffer, not zero memory traffic. Slots remain pinned until their consuming GPU command buffers complete. Safetensors alignment must be validated; otherwise an aligned packed or slot-read format is required.
+
+M2B remains opt-in, default OFF, and wear-capped. RAM snapshots and SSD persistence are separate subsystems with separate accounting.
+
+## 7. M3 constraints
+
+Suffix-tree confidence alone does not enable speculation at `B >= 2`; measured verification cost and accepted length govern activation. Rollback must not materialize full recurrent-state copies `S0…Sk` for every drafted token.
+
+Vision cache keys include image SHA-256 plus model, encoder, and preprocessing revisions.

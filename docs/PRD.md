@@ -1,4 +1,4 @@
-# brim — Product Requirements Document (v1.0)
+# brim — Product Requirements Document (v1.1)
 
 **Tagline:** *Run 35B+ models to the brim of Apple unified memory. No swap. No fans.*
 
@@ -89,3 +89,16 @@
 2. **No `LoomKV` / `SplitZip` Exponent Bit-Packing on `K8V4`:** Integer `K8V4` already removes floating-point exponent skew; custom Metal codebook kernels add high complexity for minimal gain.
 3. **No `Quest` / `SnapKV` Heuristic Sparse Cold Restore:** Full lossless 64K `K8V4` restore takes $\sim 120\text{ ms}$ on M5 NVMe, heuristic dropping risks missing code symbols, and DeltaNet recurrent states cannot be middle-sliced.
 4. **No Mandatory `sysctl iogpu.wired_limit_mb` Hacks or Dual-Model Speculation:** Must run crash-free inside default macOS limits without secondary draft models.
+
+---
+
+# PRD v1.1 Delta — M1a Custom Cache Path (2026-12-28)
+
+**Status:** Approved (sudo_subho, 2026-12-28)
+**Baseline:** PRD v1.0 (Finalized Baseline, M0)
+
+M1a does not change the OpenAI-compatible request API or expose cross-request cache reuse. It adds an opt-in custom-cache execution path, a 512-token prefill default for that path, fail-fast context and memory admission, and content-free cache/memory metrics.
+
+`mx.compile` remains experimental and default OFF. SSD persistence remains OFF. Stock M0 behavior remains available as the rollback path.
+
+**Clarified ceilings (M1a):** `max_context_tokens` (default `8192`) remains the HTTP admission ceiling; `custom_cache_max_tokens` (default `65536`) is the cache capacity ceiling. When `--custom-cache` is enabled, startup rejects `max_context_tokens > custom_cache_max_tokens` rather than silently auto-raising either value.
