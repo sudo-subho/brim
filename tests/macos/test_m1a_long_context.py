@@ -163,7 +163,8 @@ def test_gate_2_6_long_context(loaded_model):
         from mlx_lm.sample_utils import make_sampler
 
         gen = engine.generate([], max_new_tokens=16,
-                              sampler=make_sampler(0.0), resume=True)
+                              sampler=make_sampler(0.0), resume=True,
+                              deterministic_greedy=True)
         next(gen)
         gen.close()
         assert engine.scheduler_state == "idle"

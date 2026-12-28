@@ -70,7 +70,7 @@ def test_cli_flags_mapping_exist():
     # M1a (spec §5): the custom-cache flag set extends the M0 map.
     assert SERVE_FLAGS["custom_cache"] == "--custom-cache"
     assert SERVE_FLAGS["custom_cache_max_tokens"] == "--custom-cache-max-tokens"
-    assert SERVE_FLAGS["kv_page_size_tokens"] == "--kv-page-size-tokens"
+    assert SERVE_FLAGS["kv_page_size_tokens"] == "--kv-page-size"
     assert SERVE_FLAGS["kv_group_size"] == "--kv-group-size"
     assert SERVE_FLAGS["kv_attention_path"] == "--kv-attention-path"
     assert SERVE_FLAGS["experimental_compile_decode"] == "--experimental-compile-decode"

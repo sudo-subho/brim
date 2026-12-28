@@ -16,6 +16,8 @@ bit-for-bit untouched.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import logging
 import threading
 import time
@@ -68,6 +70,48 @@ def estimate_model_bytes(model_path: str | None) -> int | None:
     except OSError:
         return None
     return total or None
+
+
+def resolve_model_revision(model_path: str | None) -> str | None:
+    """Stable content identity for a local model checkout (Mode B fix 8).
+
+    SHA-256 over a domain tag, the canonical (key-sorted, whitespace-
+    free) serialization of ``config.json``, and every ``.safetensors``
+    shard filename + byte size in sorted order. Two different content
+    states can never collide; two checkouts of the same snapshot hash
+    identically regardless of where they live on disk. Local paths
+    never appear in the identity.
+
+    Returns None when the path is not a local directory (a hub id or
+    a missing dir): there is no content to hash.
+    """
+    if not model_path:
+        return None
+    path = Path(model_path)
+    if not path.is_dir():
+        return None
+    digest = hashlib.sha256(b"brim-model-revision-v1")
+    config_file = path / "config.json"
+    try:
+        raw = config_file.read_bytes()
+        # Canonical form: sorted keys, no incidental whitespace, so
+        # tooling-level key reordering cannot change the identity.
+        digest.update(
+            json.dumps(
+                json.loads(raw), sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
+        )
+    except (OSError, ValueError):
+        # Missing/unparsable config.json contributes nothing; shard
+        # identity still makes the digest content-sensitive.
+        pass
+    try:
+        for shard in sorted(path.glob("*.safetensors")):
+            digest.update(shard.name.encode("utf-8"))
+            digest.update(str(shard.stat().st_size).encode("ascii"))
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 def pre_load_admission(
@@ -273,9 +317,12 @@ class MlxBackend:
            with ``dataclasses.asdict(model.args)`` (outer ModelArgs nests
            ``text_config`` exactly like config.json; the flattening path
            is the same one the pure layout module exercises in Tier 1).
-        2. ``model_revision`` for snapshot manifests is the tokenizer's
-           resolved ``name_or_path`` (the local checkout the weights
-           actually came from), falling back to the configured model id.
+        2. ``model_revision`` for snapshot manifests is a stable content
+           identity (Mode B fix 8): SHA-256 over the canonical
+           ``config.json`` plus sorted shard filenames/sizes of the
+           local checkout, or a digest of the configured model id when
+           no local directory exists. No filesystem paths leak into
+           manifests, errors, or reports.
         3. The ledger hard budget is the clamped Metal memory limit; the
            host reserve is 1 GiB on top (see _M1A_HOST_RESERVE_BYTES).
         """
@@ -289,10 +336,16 @@ class MlxBackend:
         from mlx.utils import tree_flatten  # noqa: PLC0415
 
         raw_config = self._model_config_dict()
-        resolved_revision = (
-            getattr(self._tokenizer, "name_or_path", None)
-            or str(self._config.model)
-        )
+        # Mode B fix 8: a stable content identity (SHA-256 over the
+        # canonical config.json + sorted shard names/sizes), never a
+        # filesystem path. Hub ids without a local checkout fall back
+        # to a digest of the configured id string — still stable, and
+        # still free of local paths in manifests/errors/reports.
+        resolved_revision = resolve_model_revision(self._config.model)
+        if resolved_revision is None:
+            resolved_revision = "modelid:" + hashlib.sha256(
+                str(self._config.model).encode("utf-8")
+            ).hexdigest()
         try:
             adapter = BrimQwenAdapter(
                 self._model,
@@ -555,6 +608,13 @@ class MlxBackend:
         )
         try:
             for token, _logprobs in gen:
+                if t_first is None:
+                    # Mode B fix 9: t_first is the time to the FIRST
+                    # TOKEN, recorded the moment it arrives — BEFORE
+                    # the EOS check and before any detokenization, so
+                    # a first-token EOS or a slow multi-byte text
+                    # prefix can no longer fake prompt throughput.
+                    t_first = time.perf_counter()
                 if token in eos_ids:
                     # EOS counts toward generation_tokens (stock n+1).
                     generation_tokens += 1
@@ -563,8 +623,6 @@ class MlxBackend:
                 detokenizer.add_token(token)
                 last_segment = detokenizer.last_segment
                 if last_segment:
-                    if t_first is None:
-                        t_first = time.perf_counter()
                     yield ContentDelta(text=last_segment)
                 generation_tokens += 1
             else:

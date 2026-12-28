@@ -151,9 +151,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="custom cache capacity ceiling (default 65536)",
     )
     serve.add_argument(
-        "--kv-page-size-tokens", dest="kv_page_size_tokens", type=int,
-        default=None,
-        help="tokens per K/V page (default 512)",
+        "--kv-page-size", "--kv-page-size-tokens", dest="kv_page_size_tokens",
+        type=int, default=None,
+        help="tokens per K/V page (default 512); "
+             "--kv-page-size-tokens is a legacy alias",
     )
     serve.add_argument(
         "--kv-group-size", dest="kv_group_size", type=int, default=None,

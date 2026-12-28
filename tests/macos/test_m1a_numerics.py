@@ -332,9 +332,16 @@ def test_gate_2_1_layout_matches_loaded_model(loaded_model):
         adapter = build_adapter(model, tokenizer)
         layout = adapter.layout
         assert layout.model_type == "qwen3_5"
-        # The loader resolved and recorded the full local revision.
-        assert adapter.model_revision == tokenizer.name_or_path
-        assert len(adapter.model_revision) > 0
+        # Mode B fix 8: the recorded revision is a stable CONTENT
+        # identity (SHA-256 over canonical config.json + sorted shard
+        # names/sizes), never the tokenizer's local filesystem path.
+        from brim.backends.mlx_backend import resolve_model_revision
+
+        expected = resolve_model_revision(os.environ[MODEL_ENV])
+        assert expected is not None
+        assert adapter.model_revision == expected
+        assert tokenizer.name_or_path not in adapter.model_revision
+        assert len(adapter.model_revision) >= 64
         layers = getattr(model, "language_model", model).layers
         assert layout.num_layers == len(layers)
         for alayer in layout.attention_layers:

@@ -18,6 +18,7 @@ collection on Debian stays import-clean.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import os
 import sys
 
@@ -81,6 +82,8 @@ def greedy_collect(engine, prompt_tokens: list[int], n: int, **gen_kwargs):
 
     logprobs are [1, vocab] mx arrays (fp32) in yield order.
     ``gen_kwargs`` pass through to ``engine.generate`` (e.g. resume=True).
+    Mode B fix 4: every greedy_collect sequence declares
+    ``deterministic_greedy=True`` so snapshot/restore/resume stay legal.
     """
     import mlx.core as mx  # local: fixture-scoped macOS only
     from mlx_lm.sample_utils import make_sampler
@@ -89,7 +92,8 @@ def greedy_collect(engine, prompt_tokens: list[int], n: int, **gen_kwargs):
     tokens: list[int] = []
     logprobs = []
     for token, lp in engine.generate(
-        prompt_tokens, max_new_tokens=n, sampler=sampler, **gen_kwargs
+        prompt_tokens, max_new_tokens=n, sampler=sampler,
+        deterministic_greedy=True, **gen_kwargs
     ):
         tokens.append(int(token))
         logprobs.append(mx.array(lp))
@@ -103,13 +107,22 @@ def greedy_collect(engine, prompt_tokens: list[int], n: int, **gen_kwargs):
 
 
 def build_adapter(model, tokenizer, *, path: str = "paged", group_size: int = 64):
+    from brim.backends.mlx_backend import resolve_model_revision
     from brim.backends.qwen_adapter import BrimQwenAdapter
 
+    # Mode B fix 8 consistency: manifests carry the stable content
+    # identity, never a local filesystem path.
+    model_path = os.environ.get(MODEL_ENV, "")
+    resolved = resolve_model_revision(model_path)
+    if resolved is None:
+        resolved = "modelid:" + hashlib.sha256(
+            model_path.encode("utf-8")
+        ).hexdigest()
     return BrimQwenAdapter(
         model,
         raw_config=model_config_dict(model),
         model_id=os.environ[MODEL_ENV],
-        resolved_revision=tokenizer.name_or_path,
+        resolved_revision=resolved,
         group_size=group_size,
         kv_attention_path=path,
     )

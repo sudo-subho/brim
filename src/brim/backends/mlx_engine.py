@@ -41,13 +41,29 @@ Subtle assumptions recorded for Mode B review:
    synchronous chunk (its cache updates are already evaluated), then
    exits; mid-decode cancellation drains the one outstanding step and
    discards, so the cache is never reused with half-applied updates.
+   An ordinary exception on the decode path ALSO drains the one
+   outstanding step (so no async update lands in a discarded cache),
+   discards the sequence, and re-raises the ORIGINAL exception; a
+   drain-machinery failure during that cleanup marks the engine FAILED
+   but never masks the original error (Mode B fix 2).
 5. ``drain()`` failures mark the engine FAILED permanently (no cache
    reuse); ``close()`` is idempotent and refuses to run with an
    outstanding decode step (drain first).
-6. Restore reserves snapshot-pool bytes for the install overlap
-   window (old + new state coexist briefly), then releases them; the
+6. Restore is ATOMIC (Mode B fix 3): every layer is restored into a
+   freshly constructed staging cache list, deep-copied, synchronously
+   evaluated, and offset-validated there; only then are the caches,
+   token history, pending token, and determinism metadata swapped
+   under the state lock. Any failure discards staging, releases the
+   overlap reservation, and leaves the previous live sequence
+   untouched. The overlap window (old + new state coexisting) is
+   covered by a snapshot-pool reservation released afterwards; the
    restored steady state stays covered by the engine's worst-case
    sequence reservation plus the snapshot's own reservation.
+   6b. Snapshots and ``resume=True`` are legal only for deterministic
+   GREEDY sequences: ``generate`` declares this via
+   ``deterministic_greedy=True`` and snapshot/restore/resume reject
+   everything else with ``SnapshotUnsupportedError`` BEFORE touching
+   live state (Mode B fix 4).
 7. The reference (dense) attention path is rejected above 16384
    configured tokens unless ``BRIM_M1A_REFERENCE_PATH_UNCAPPED=1`` is
    set (test-only override against dense-KV exhaustion at 64K).
@@ -79,6 +95,7 @@ from brim.engine.cache_types import (
     CacheError,
     EngineStateError,
     SnapshotMismatchError,
+    SnapshotUnsupportedError,
 )
 from brim.engine.decode_scheduler import DecodeScheduler, SchedulerState
 from brim.engine.memory_ledger import MemoryLedger, Reservation
@@ -119,6 +136,9 @@ class SequenceSnapshot:
     pool_bytes: Mapping[str, int]
     reservation_id: int
     _release_fn: Callable[[], None] = field(repr=False, compare=False)
+    # Mode B fix 4: snapshots exist only for deterministic greedy
+    # sequences; restore reinstates the same contract.
+    deterministic: bool = True
 
     def release(self) -> None:
         """Return this snapshot's ledger reservation (idempotent)."""
@@ -182,6 +202,11 @@ class BrimMlxEngine:
         self._token_ids: list[int] = []
         self._pending_token: int | None = None
         self._pending_logprobs: mx.array | None = None
+        # Mode B fix 4: determinism contract of the retained sequence.
+        # Only deterministic greedy sequences may be snapshotted,
+        # restored, or resumed; ordinary non-greedy generation is fine
+        # but never forks.
+        self._sequence_deterministic = False
         # Lifecycle.
         self._active = False
         self._closed = False
@@ -333,12 +358,18 @@ class BrimMlxEngine:
         logits_processors: Iterable[LogitsProcessor] = (),
         cancel: CancelEvent | None = None,
         resume: bool = False,
+        deterministic_greedy: bool = False,
     ):
         """Yield ``(token_id, logprobs)`` pairs (spec §11).
 
         ``token_ids`` is the prompt (ignored when ``resume=True``).
         The next decode step is always scheduled before the current
         token is yielded; at most one step is outstanding.
+
+        ``deterministic_greedy`` (Mode B fix 4) declares the sampler
+        deterministic greedy. Only deterministic greedy sequences may be
+        snapshotted, restored, or resumed; a non-greedy ``resume`` is
+        rejected before any live state is touched.
         """
         processors = tuple(logits_processors)
         # -- validation before any model execution ---------------------------
@@ -352,7 +383,9 @@ class BrimMlxEngine:
                 raise EngineStateError(
                     "generate is not reentrant: a sequence is already active"
                 )
-            self._active = True
+            # Mode B fix 1: EVERY preflight check runs BEFORE
+            # ``_active`` is set, so a rejected request can never leave
+            # the engine permanently busy.
             if not resume:
                 prompt = list(token_ids)
                 if not prompt:
@@ -374,7 +407,35 @@ class BrimMlxEngine:
                         "normal-completion pause first; cancelled sequences "
                         "are discarded)"
                     )
+                # Mode B fix 7: resume preflight capacity check, before
+                # any forward or allocation. The retained history plus
+                # the unprocessed pending token plus the new budget
+                # must fit the configured capacity.
+                retained = len(self._token_ids) + (
+                    1 if self._pending_token is not None else 0
+                )
+                if retained + max_new_tokens > self._max_tokens:
+                    self._note_rejection("attention")
+                    raise CacheCapacityError(
+                        f"resume needs {retained} retained + "
+                        f"{max_new_tokens} new tokens, exceeding cache "
+                        f"capacity {self._max_tokens}"
+                    )
+                # Mode B fix 4: resume is a branch of the retained
+                # sequence; non-greedy continuation is rejected before
+                # live state is touched (RNG state is not checkpointed
+                # in M1a, so it must not be silently reused).
+                if not deterministic_greedy:
+                    raise SnapshotUnsupportedError(
+                        "resume requires deterministic greedy sampling "
+                        "(M1a checkpoints no sampler/RNG state; pass "
+                        "deterministic_greedy=True for a greedy branch)"
+                    )
                 prompt = []
+            # All checks passed: only now mark the engine active and
+            # record the sequence's determinism contract.
+            self._active = True
+            self._sequence_deterministic = deterministic_greedy
         try:
             yield from self._generate_inner(
                 prompt,
@@ -412,6 +473,12 @@ class BrimMlxEngine:
                 return
 
         cancelled = False
+        # Outstanding-step bookkeeping lives OUTSIDE the try so the
+        # exception drain below can always see what is in flight
+        # (Mode B fix 2), even when the failure precedes the loop.
+        pending = False
+        next_y: mx.array | None = None
+        next_lp: mx.array | None = None
         try:
             if not resume:
                 logits, cancelled = self._prefill(prompt, cancel=cancel)
@@ -437,9 +504,6 @@ class BrimMlxEngine:
                 current_lp = self._pending_logprobs
 
             # -- overlapped decode loop ----------------------------------------
-            pending = False
-            next_y: mx.array | None = None
-            next_lp: mx.array | None = None
             generated = 0
             first_pass = True
             while True:
@@ -490,7 +554,32 @@ class BrimMlxEngine:
         except GeneratorExit:
             # Consumer closed the stream (EOS stop, disconnect, or
             # cancellation): drain the outstanding step, then discard.
-            self._drain_and_discard()
+            self._drain_and_discard(
+                *(  # outstanding outputs, if a step is in flight
+                    (next_y, next_lp) if pending else ()
+                )
+            )
+            raise
+        except Exception:
+            # Mode B fix 2: an ordinary failure (adapter forward,
+            # sampling, evaluation) must not strand the scheduler in
+            # PREFILLING/DECODE_STEP_PENDING with pending work over
+            # caches a later request could reset. Drain the outstanding
+            # token/log-probs and complete state synchronously, discard
+            # the sequence, then re-raise the ORIGINAL exception; a
+            # drain failure marks the engine FAILED (no cache reuse)
+            # without masking it.
+            try:
+                self._drain_and_discard(
+                    reason="error",
+                    *(
+                        (next_y, next_lp) if pending else ()
+                    ),
+                )
+            except Exception:
+                # Drain machinery already recorded FAILED where
+                # applicable; never mask the original exception.
+                pass
             raise
         if cancel is not None and cancel.is_set():
             # Loop exited via the cancel check: discard retained state.
@@ -520,18 +609,29 @@ class BrimMlxEngine:
         self._pending_token = None
         self._pending_logprobs = None
 
-    def _drain_and_discard(self) -> None:
+    def _drain_and_discard(
+        self, *extra_outputs: mx.array, reason: str = "cancel"
+    ) -> None:
         """Drain outstanding work, then discard the whole sequence.
 
+        ``extra_outputs`` (Mode B fix 2) are the outstanding step's
+        token/log-prob arrays; they are evaluated together with the
+        complete cache state so nothing half-applied survives.
+        ``reason="error"`` skips the cancellation counter (the drain is
+        a failure cleanup, not a client cancellation).
         Drain failures mark the engine FAILED (no cache reuse); the
         sequence's retained state is dropped either way.
         """
-        if self._metrics is not None:
+        if self._metrics is not None and reason == "cancel":
             self._metrics.inc("m1a_cancellations_total")
         drained = self._scheduler.begin_drain()
         if drained:
             try:
-                mx.eval(*cache_state_arrays(self._caches))
+                arrays = list(extra_outputs) + list(
+                    cache_state_arrays(self._caches)
+                )
+                if arrays:
+                    mx.eval(*arrays)
                 mx.synchronize()
             except Exception:
                 self._scheduler.mark_drain_failure()
@@ -579,6 +679,15 @@ class BrimMlxEngine:
                     f"{self._scheduler.state.value}); drain or finish the "
                     "sequence first"
                 )
+            # Mode B fix 4: only deterministic greedy sequences fork.
+            # A stateful/non-greedy sampler's RNG is not checkpointed in
+            # M1a, so a restored branch must never silently continue it.
+            if not self._sequence_deterministic:
+                raise SnapshotUnsupportedError(
+                    "snapshot requires a deterministic greedy sequence "
+                    "(generate with deterministic_greedy=True; M1a "
+                    "checkpoints no sampler/RNG state)"
+                )
             token_ids = tuple(self._token_ids)
             offset = validate_cache_offsets(self._caches)
             if offset != len(token_ids):
@@ -625,6 +734,7 @@ class BrimMlxEngine:
             layers=layers,
             pool_bytes=dict(pools),
             reservation_id=reservation.reservation_id,
+            deterministic=True,
             _release_fn=self._make_snapshot_release(reservation),
         )
         with self._state_lock:
@@ -655,10 +765,21 @@ class BrimMlxEngine:
         return release
 
     def restore(self, snapshot: SequenceSnapshot) -> None:
-        """Install a snapshot as this engine's retained sequence."""
+        """Install a snapshot as this engine's retained sequence.
+
+        Mode B fix 3: the restore is ATOMIC. Every layer is restored
+        into a freshly constructed STAGING cache list — deep-copied,
+        synchronously evaluated, and offset-validated there. Only after
+        every layer verifies are the staging caches swapped in under
+        the state lock. Any failure discards the staging list (and its
+        overlap reservation) and leaves the previous live sequence
+        untouched, byte for byte.
+        """
         self._check_usable()
         if not isinstance(snapshot, SequenceSnapshot):
             raise CacheError("restore expects a SequenceSnapshot")
+        # The state lock is held for the WHOLE install: nothing can
+        # interleave between verification and the atomic swap.
         with self._state_lock:
             if self._active:
                 raise EngineStateError(
@@ -683,6 +804,21 @@ class BrimMlxEngine:
                 page_size=self._page_size,
                 group_size=group,
             )
+            if snapshot.next_token is None:
+                raise SnapshotMismatchError(
+                    "snapshot carries no next decode token"
+                )
+            # Mode B fix 3/4: a snapshot claiming non-greedy determinism
+            # is rejected before staging (only snapshot() output, always
+            # deterministic, may install).
+            if not snapshot.deterministic:
+                raise SnapshotUnsupportedError(
+                    "restore requires a deterministic greedy snapshot "
+                    "(M1a checkpoints no sampler/RNG state)"
+                )
+            # Layer structure is verified against the LIVE caches; the
+            # staging list below is built by the same adapter, so its
+            # layer types are identical by construction.
             if len(snapshot.layers) != len(self._caches):
                 raise SnapshotMismatchError(
                     f"snapshot has {len(snapshot.layers)} layers but the "
@@ -710,30 +846,42 @@ class BrimMlxEngine:
                 + pools.get("conv", 0)
                 + pools.get("page_metadata", 0)
             )
-            # Cover the old+new overlap window during install.
+            # Cover the old+new overlap window during the staged install.
             overlap = self._ledger.reserve_snapshot(total)
-        try:
-            for layer_snap, cache in zip(snapshot.layers, self._caches):
-                cache.restore(layer_snap)  # deep-copies again (spec §10)
-            mx.eval(*cache_state_arrays(self._caches))
-            offset = validate_cache_offsets(self._caches)
-            if offset != snapshot.manifest.token_count:
-                raise SnapshotMismatchError(
-                    f"restored caches sit at {offset} tokens but the "
-                    f"manifest says {snapshot.manifest.token_count}"
-                )
-            self._token_ids = list(snapshot.token_ids)
-            self._pending_token = snapshot.next_token
-            self._pending_logprobs = None
-            if self._pending_token is None:
-                raise SnapshotMismatchError(
-                    "snapshot carries no next decode token"
-                )
-        finally:
             try:
-                self._ledger.release(overlap)
-            except CacheError:
-                pass
+                # -- staged install (Mode B fix 3): live caches untouched
+                # until every staging layer has validated.
+                staging = self._adapter.make_cache(
+                    max_tokens=self._max_tokens,
+                    page_size=self._page_size,
+                )
+                if len(staging) != len(snapshot.layers):
+                    raise SnapshotMismatchError(
+                        f"staging holds {len(staging)} layers but the "
+                        f"snapshot has {len(snapshot.layers)}"
+                    )
+                for layer_snap, cache in zip(snapshot.layers, staging):
+                    cache.restore(layer_snap)  # deep-copies again (spec §10)
+                mx.eval(*cache_state_arrays(staging))
+                offset = validate_cache_offsets(staging)
+                if offset != snapshot.manifest.token_count:
+                    raise SnapshotMismatchError(
+                        f"restored caches sit at {offset} tokens but the "
+                        f"manifest says {snapshot.manifest.token_count}"
+                    )
+                # Everything validated: the ONE atomic swap. On any
+                # error above this line, staging is discarded and the
+                # live sequence below survives untouched.
+                self._caches = staging
+                self._token_ids = list(snapshot.token_ids)
+                self._pending_token = snapshot.next_token
+                self._pending_logprobs = None
+                self._sequence_deterministic = snapshot.deterministic
+            finally:
+                try:
+                    self._ledger.release(overlap)
+                except CacheError:
+                    pass
         # Restored sequence is quiescent and continuable: READY.
         self._scheduler.restore_ready()
         if self._metrics is not None:

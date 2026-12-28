@@ -184,10 +184,11 @@ SERVE_FLAGS: dict[str, str] = {
     "allow_multiple": "--allow-multiple",
     "heartbeat_seconds": "--heartbeat-seconds",
     "shutdown_grace_seconds": "--shutdown-grace-seconds",
-    # M1a (spec §5).
+    # M1a (spec §5). Mode B fix 10: canonical flag --kv-page-size per
+    # spec §5; --kv-page-size-tokens stays as a legacy alias in cli.py.
     "custom_cache": "--custom-cache",
     "custom_cache_max_tokens": "--custom-cache-max-tokens",
-    "kv_page_size_tokens": "--kv-page-size-tokens",
+    "kv_page_size_tokens": "--kv-page-size",
     "kv_group_size": "--kv-group-size",
     "kv_attention_path": "--kv-attention-path",
     "experimental_compile_decode": "--experimental-compile-decode",

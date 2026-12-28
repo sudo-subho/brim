@@ -412,7 +412,13 @@ class _CompiledPagedDecode:
         self._inputs[idx + 1] = pages[-1].v  # type: ignore[index]
         self._inputs[idx + 2] = tail_mask
         try:
-            out = self._compiled()
+            # Mode B fix 5: the compiled callable must be invoked with
+            # its explicit positional arguments (q, *flat) — the very
+            # arrays captured in ``inputs=`` — not with none. Calling
+            # it bare raised a TypeError at run time (traced fn
+            # requires every positional arg), so compiled attention
+            # never actually executed.
+            out = self._compiled(*self._inputs)
         except Exception:
             self.disabled = True
             self.fallbacks += 1
@@ -793,6 +799,13 @@ class BrimPagedKVCache:
                 v_biases=v_biases,
             )
         else:
+            assert (
+                self._tail_k.dtype == mx.float16
+                and self._tail_v.dtype == mx.float16
+            ), (
+                f"layer {self._layout.layer_index}: fp16 page frozen from "
+                f"a {self._tail_k.dtype}/{self._tail_v.dtype} tail"
+            )
             ref = PageRef(
                 storage="fp16",
                 valid_tokens=self._page_size,
@@ -830,7 +843,16 @@ class BrimPagedKVCache:
             pos = 0
             while pos < n:
                 if self._tail_k is None:
-                    self._zero_tail(self._dtype)
+                    if self._layout.storage == "fp16":
+                        # Mode B fix 6: the FP16 boundary tail — including
+                        # its zero padding — is allocated float16 from
+                        # creation, never in the model activation dtype.
+                        # ``_freeze_tail`` moves the tail verbatim into a
+                        # full "fp16" page, so the boundary dtype must be
+                        # enforced upstream of the freeze.
+                        self._zero_tail(mx.float16)
+                    else:
+                        self._zero_tail(self._dtype)
                 room = self._page_size - self._tail_valid
                 take = min(room, n - pos)
                 seg_k = k_in[:, pos : pos + take, :]
@@ -851,6 +873,13 @@ class BrimPagedKVCache:
                 )
                 self._tail_k = new_k
                 self._tail_v = new_v
+                if self._layout.storage == "fp16":
+                    assert new_k.dtype == mx.float16 and (
+                        new_v.dtype == mx.float16
+                    ), (
+                        f"layer {self._layout.layer_index}: fp16 boundary "
+                        f"tail drifted to {new_k.dtype}/{new_v.dtype}"
+                    )
                 self._tail_valid += take
                 pos += take
                 if self._tail_valid == self._page_size:
@@ -964,6 +993,13 @@ class BrimPagedKVCache:
             arrays = self.state_arrays()
             names = tuple(n for n, _ in self.named_state_arrays())
             copies = tuple(_deep_copy_eval(a) for a in arrays)
+            if self._layout.storage == "fp16":
+                # Mode B fix 6: the boundary dtype contract holds on the
+                # snapshot side too (pages AND tail).
+                _check_fp16_boundary(
+                    names, copies, layer_index=self._layout.layer_index,
+                    exc=CacheLayoutError,
+                )
             shapes = tuple(tuple(int(x) for x in a.shape) for a in copies)
             dtypes = tuple(str(a.dtype) for a in copies)
             return PagedLayerSnapshot(
@@ -1007,6 +1043,13 @@ class BrimPagedKVCache:
                         f"shape/dtype mismatch ({a.shape}/{a.dtype} vs "
                         f"{shape}/{dtype})"
                     )
+            if self._layout.storage == "fp16":
+                # Mode B fix 6: a restored fp16 layer must carry float16
+                # boundary K/V (pages AND tail) — never the model dtype.
+                _check_fp16_boundary(
+                    snapshot.names, arrays,
+                    layer_index=self._layout.layer_index, exc=CacheError,
+                )
             # Rebuild structure from the flat copy list.
             self._install_flat(arrays, snapshot.names)
             self._offset = snapshot.offset
@@ -1397,3 +1440,26 @@ def _ref_names(ref: PageRef) -> list[str]:
 
 def _ref_nbytes(ref: PageRef) -> int:
     return sum(_arr_nbytes(a) for a in _ref_arrays(ref))
+
+
+def _check_fp16_boundary(
+    names: Sequence[str],
+    arrays: Sequence[mx.array],
+    *,
+    layer_index: int,
+    exc: type[BaseException],
+) -> None:
+    """Mode B fix 6: every FP16 page/tail K/V array must be float16.
+
+    Boundary arrays are exactly the snapshot names ending in ``_k`` or
+    ``_v`` (``layer{i}_page{p}_k``, ``layer{i}_tail_v``, ...); packed
+    k8v4 names end in ``_k_packed`` & co. and never match.
+    """
+    for name, arr in zip(names, arrays):
+        if (name.endswith("_k") or name.endswith("_v")) and (
+            arr.dtype != mx.float16
+        ):
+            raise exc(
+                f"layer {layer_index}: fp16 boundary array {name!r} has "
+                f"dtype {arr.dtype}, expected float16"
+            )
