@@ -1,15 +1,24 @@
-"""Darwin-isolated MLX backend — the ONLY module permitted to import mlx/mlx_lm.
+"""Darwin-isolated MLX backend — one of the ONLY MLX import sites.
 
 All mlx imports happen lazily inside methods (never at module import time),
 so this file itself stays importable on Debian Linux aarch64 for CI checks.
 M0 uses stock ``mlx_lm.stream_generate``; ``BatchGenerator`` is bypassed
 entirely (see docs/specs/M0-spine-profiler.md §6.2).
+
+M1a (spec §4): with ``--custom-cache`` this backend additionally builds the
+BrimQwenAdapter + BrimMlxEngine + MemoryLedger + M1aMetrics stack after
+``mlx_lm.load`` and routes ``stream()`` through the engine's token stream
+with the same detokenizer semantics as pinned ``mlx_lm.stream_generate``
+(clarification 3). With ``custom_cache=False`` the stock M0 path is
+bit-for-bit untouched.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Iterator
 
@@ -29,6 +38,12 @@ logger = logging.getLogger("brim.mlx")
 # Stage B fix 1: safety headroom on top of raw weight bytes for the
 # pre-load admission check (KV/activation scratch above the shards).
 _ADMISSION_HEADROOM_BYTES = 2 * 1024**3  # 2 GiB
+
+# M1a ledger host reserve (spec §12): the Metal memory limit is already
+# clamped below the recommended working set at load time; this reserve
+# additionally covers non-MLX host allocations (Python, tokenizer,
+# HTTP buffers) inside the ledger's hard budget.
+_M1A_HOST_RESERVE_BYTES = 1 * 1024**3  # 1 GiB
 
 
 def _fmt_gb(num_bytes: float) -> str:
@@ -111,6 +126,11 @@ class MlxBackend:
         self._memory_limit_bytes: int | None = None
         self._model_id: str = str(config.model)
         self._lock = threading.Lock()
+        # M1a custom-cache stack (built in load() only when enabled).
+        self._m1a_adapter = None
+        self._m1a_engine = None
+        self._m1a_ledger = None
+        self._m1a_metrics = None
 
     # -- helpers ----------------------------------------------------------
 
@@ -154,12 +174,19 @@ class MlxBackend:
         Includes the Metal maximum recommended working-set size when the
         device exposes it (Mode B fix 7: the probe result is exported, not
         silently kept private).
+
+        M1a: with the custom cache active, the engine's ``m1a_*`` metrics
+        (unprefixed keys with one fixed ``pool`` label) merge here; the
+        server renders them with the ``brim_`` prefix, so they surface as
+        the spec's ``brim_m1a_*`` names with zero server changes.
         """
         out = self._memory_snapshot_fields()
         if self._max_working_set is not None:
             out["mx_max_recommended_working_set_bytes"] = float(
                 self._max_working_set
             )
+        if self._m1a_metrics is not None:
+            out.update(self._m1a_metrics.export())
         return out
 
     def _probe_device_info(self) -> None:
@@ -234,6 +261,130 @@ class MlxBackend:
                 code="tokenizer_incompatible",
                 fatal=True,
             )
+        if self._config.custom_cache:
+            self._build_custom_cache_stack()
+
+    def _build_custom_cache_stack(self) -> None:
+        """M1a: adapter + engine + ledger + metrics after mlx_lm.load.
+
+        Subtle assumptions recorded for Mode B review:
+
+        1. The raw model config for layout derivation is reconstructed
+           with ``dataclasses.asdict(model.args)`` (outer ModelArgs nests
+           ``text_config`` exactly like config.json; the flattening path
+           is the same one the pure layout module exercises in Tier 1).
+        2. ``model_revision`` for snapshot manifests is the tokenizer's
+           resolved ``name_or_path`` (the local checkout the weights
+           actually came from), falling back to the configured model id.
+        3. The ledger hard budget is the clamped Metal memory limit; the
+           host reserve is 1 GiB on top (see _M1A_HOST_RESERVE_BYTES).
+        """
+        # M1a seam modules import mlx at module level: import here, at
+        # load time, so the module itself stays importable on Debian.
+        from brim.backends.mlx_engine import BrimMlxEngine  # noqa: PLC0415
+        from brim.backends.qwen_adapter import BrimQwenAdapter  # noqa: PLC0415
+        from brim.engine.cache_types import MemoryAdmissionError  # noqa: PLC0415
+        from brim.engine.memory_ledger import MemoryLedger  # noqa: PLC0415
+        from brim.telemetry.m1a_metrics import M1aMetrics  # noqa: PLC0415
+        from mlx.utils import tree_flatten  # noqa: PLC0415
+
+        raw_config = self._model_config_dict()
+        resolved_revision = (
+            getattr(self._tokenizer, "name_or_path", None)
+            or str(self._config.model)
+        )
+        try:
+            adapter = BrimQwenAdapter(
+                self._model,
+                raw_config=raw_config,
+                model_id=self._model_id,
+                resolved_revision=str(resolved_revision),
+                group_size=self._config.kv_group_size,
+                kv_attention_path=self._config.kv_attention_path,
+                experimental_compile_decode=(
+                    self._config.experimental_compile_decode
+                ),
+            )
+        except MemoryAdmissionError as exc:
+            raise BackendFailure(str(exc), code="memory_admission", fatal=True)
+        except Exception as exc:
+            raise BackendFailure(
+                f"custom-cache layout rejected the loaded model: {exc}",
+                code="cache_layout",
+                fatal=True,
+            ) from exc
+        budget = self._memory_limit_bytes or self._max_working_set
+        if budget is None:
+            raise BackendFailure(
+                "custom-cache requires a known memory budget (device info "
+                "unavailable)",
+                code="memory_admission",
+                fatal=True,
+            )
+        ledger = MemoryLedger(
+            hard_budget_bytes=int(budget),
+            host_reserve_bytes=_M1A_HOST_RESERVE_BYTES,
+        )
+        try:
+            weight_bytes = int(
+                sum(arr.nbytes for _, arr in tree_flatten(self._model.parameters()))
+            )
+            ledger.register_weights(weight_bytes)
+        except MemoryAdmissionError as exc:
+            raise BackendFailure(str(exc), code="memory_admission", fatal=True)
+        metrics = M1aMetrics()
+        try:
+            engine = BrimMlxEngine(
+                adapter,
+                max_tokens=self._config.custom_cache_max_tokens,
+                page_size=self._config.kv_page_size_tokens,
+                prefill_step_size=self._config.mlx_prefill_step_size,
+                ledger=ledger,
+                metrics=metrics,
+            )
+        except MemoryAdmissionError as exc:
+            # Worst-case 64K sequence reservation exceeded the ledger:
+            # fail at startup, never silently shrink or swap (spec §12).
+            raise BackendFailure(
+                f"insufficient ledger capacity for a {self._config.custom_cache_max_tokens}-token "
+                f"custom cache: {exc}",
+                code="memory_admission",
+                fatal=True,
+            )
+        except Exception as exc:
+            raise BackendFailure(
+                f"custom-cache engine init failed: {exc}",
+                code="cache_layout",
+                fatal=True,
+            ) from exc
+        self._m1a_adapter = adapter
+        self._m1a_ledger = ledger
+        self._m1a_metrics = metrics
+        self._m1a_engine = engine
+        logger.info(
+            "M1a custom cache active: max_tokens=%d page_size=%d group=%d path=%s "
+            "compile=%s",
+            self._config.custom_cache_max_tokens,
+            self._config.kv_page_size_tokens,
+            self._config.kv_group_size,
+            self._config.kv_attention_path,
+            self._config.experimental_compile_decode,
+        )
+
+    def _model_config_dict(self) -> dict:
+        """Raw config mapping from the loaded model's parsed args."""
+        args = getattr(self._model, "args", None)
+        if args is None or not dataclasses.is_dataclass(args):
+            lm = getattr(self._model, "language_model", None)
+            args = getattr(lm, "args", None)
+        if args is None or not dataclasses.is_dataclass(args):
+            raise BackendFailure(
+                "custom-cache requires a dataclass model args object for "
+                "layout derivation (qwen3_5 family)",
+                code="cache_layout",
+                fatal=True,
+            )
+        return dataclasses.asdict(args)
 
     def model_info(self) -> ModelInfo:
         return ModelInfo(
@@ -311,6 +462,9 @@ class MlxBackend:
     ) -> Iterator[ContentDelta | Completion]:
         if self._model is None or self._tokenizer is None:
             raise BackendFailure("backend not loaded", code="not_loaded", fatal=True)
+        if self._m1a_engine is not None:
+            yield from self._stream_custom_cache(request)
+            return
         mlx_lm = self._mlx_lm
         prompt = self._render_prompt(request)
         sampler = self._make_sampler(request)
@@ -367,8 +521,108 @@ class MlxBackend:
                 logger.debug("mx.synchronize() after stream close failed",
                              exc_info=True)
 
+    def _stream_custom_cache(
+        self, request: ChatMessages
+    ) -> Iterator[ContentDelta | Completion]:
+        """M1a custom-cache stream (spec §11 + clarification 3).
+
+        Mirrors pinned ``mlx_lm.stream_generate`` semantics exactly:
+        ``detokenizer.reset()`` once, ``add_token`` before reading
+        ``last_segment``, EOS break BEFORE ``add_token``,
+        ``finalize()`` + any final ``last_segment`` text BEFORE the
+        Completion, and ``generation_tokens`` counts the EOS token
+        (n+1 at the EOS iteration). Zero trailing truncation.
+        """
+        engine = self._m1a_engine
+        assert engine is not None
+        tokenizer = self._tokenizer
+        mx = self._mx
+        prompt = self._render_prompt(request)
+        sampler = self._make_sampler(request)
+        token_ids = tokenizer.encode(prompt)
+        prompt_tokens = len(token_ids)
+        detokenizer = tokenizer.detokenizer
+        detokenizer.reset()
+        eos_ids = tokenizer.eos_token_ids
+        finish = "length"
+        generation_tokens = 0
+        t_start = time.perf_counter()
+        t_first: float | None = None
+        gen = engine.generate(
+            token_ids,
+            max_new_tokens=request.max_tokens,
+            sampler=sampler,
+        )
+        try:
+            for token, _logprobs in gen:
+                if token in eos_ids:
+                    # EOS counts toward generation_tokens (stock n+1).
+                    generation_tokens += 1
+                    finish = "stop"
+                    break
+                detokenizer.add_token(token)
+                last_segment = detokenizer.last_segment
+                if last_segment:
+                    if t_first is None:
+                        t_first = time.perf_counter()
+                    yield ContentDelta(text=last_segment)
+                generation_tokens += 1
+            else:
+                t_first = t_first or time.perf_counter()
+            # Final flush: any trailing bytes land BEFORE Completion.
+            detokenizer.finalize()
+            last_segment = detokenizer.last_segment
+            if last_segment:
+                yield ContentDelta(text=last_segment)
+        finally:
+            # Deterministic cleanup: closing the generator drains any
+            # outstanding decode step and discards the sequence (EOS
+            # stop, client disconnect, cancellation), then a public
+            # synchronize so request-local references release safely.
+            gen.close()
+            try:
+                mx.synchronize()  # type: ignore[union-attr]
+            except Exception:  # pragma: no cover - defensive
+                logger.debug("mx.synchronize() after custom stream failed",
+                             exc_info=True)
+        now = time.perf_counter()
+        prompt_tps = (
+            prompt_tokens / (t_first - t_start)
+            if t_first is not None and t_first > t_start
+            else None
+        )
+        generation_tps = (
+            generation_tokens / (now - t_first)
+            if t_first is not None and generation_tokens > 0 and now > t_first
+            else None
+        )
+        peak_memory_bytes: int | None = None
+        try:
+            peak_memory_bytes = int(mx.get_peak_memory())  # type: ignore[union-attr]
+        except Exception:  # pragma: no cover - defensive
+            logger.debug("mx.get_peak_memory() unavailable", exc_info=True)
+        yield Completion(
+            finish_reason=finish,
+            stats=GenerationStats(
+                prompt_tokens=prompt_tokens,
+                generation_tokens=generation_tokens,
+                prompt_tps=prompt_tps,
+                generation_tps=generation_tps,
+                peak_memory_bytes=peak_memory_bytes,
+            ),
+        )
+
     def close(self) -> None:
         """Shutdown / abnormal-cleanup path: clear MLX buffer cache."""
+        if self._m1a_engine is not None:
+            try:
+                self._m1a_engine.close()
+            except Exception:  # pragma: no cover - defensive
+                logger.warning("custom-cache engine close failed", exc_info=True)
+            self._m1a_engine = None
+            self._m1a_adapter = None
+            self._m1a_ledger = None
+            self._m1a_metrics = None
         mx = self._mx
         try:
             if mx is not None:

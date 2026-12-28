@@ -139,6 +139,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve.add_argument("--heartbeat-seconds", type=float, default=None, help="SSE comment heartbeat interval (default 15)")
     serve.add_argument("--shutdown-grace-seconds", type=float, default=None, help="grace before cancelling the active session (default 5)")
+    # M1a (spec §5): custom cache path, opt-in and OFF by default.
+    serve.add_argument(
+        "--custom-cache", dest="custom_cache", action="store_true", default=None,
+        help="opt-in M1a custom paged K8V4 + FP32 Gated DeltaNet cache path "
+             "(default off: stock M0 path untouched)",
+    )
+    serve.add_argument(
+        "--custom-cache-max-tokens", dest="custom_cache_max_tokens", type=int,
+        default=None,
+        help="custom cache capacity ceiling (default 65536)",
+    )
+    serve.add_argument(
+        "--kv-page-size-tokens", dest="kv_page_size_tokens", type=int,
+        default=None,
+        help="tokens per K/V page (default 512)",
+    )
+    serve.add_argument(
+        "--kv-group-size", dest="kv_group_size", type=int, default=None,
+        help="K8V4 quantization group size (default 64)",
+    )
+    serve.add_argument(
+        "--kv-attention-path", dest="kv_attention_path", default=None,
+        choices=["paged", "reference"],
+        help="paged attention implementation (default paged; reference is a "
+             "dense test-only path)",
+    )
+    serve.add_argument(
+        "--experimental-compile-decode", dest="experimental_compile_decode",
+        action="store_true", default=None,
+        help="experimental mx.compile of the fixed one-token decode "
+             "subgraph, shapeless=False (default off)",
+    )
     return parser
 
 

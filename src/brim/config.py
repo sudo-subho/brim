@@ -47,6 +47,22 @@ class BrimConfig:
     allow_multiple: bool = False
     heartbeat_seconds: float = 15.0
     shutdown_grace_seconds: float = 5.0
+    # M1a custom cache path (spec §5): opt-in, default OFF, so the M0
+    # stock path is bit-for-bit untouched when custom_cache is False.
+    custom_cache: bool = False
+    # Cache capacity ceiling (spec §5 / clarification 2): the paged
+    # K8V4 + FP32 Gated DeltaNet cache may hold at most this many
+    # tokens. Independent of max_context_tokens, which stays the HTTP
+    # admission ceiling (default 8192). Never silently auto-raised.
+    custom_cache_max_tokens: int = 65536
+    kv_page_size_tokens: int = 512
+    kv_group_size: int = 64
+    # "paged" (production online-softmax) or "reference" (dense,
+    # test-only differential path).
+    kv_attention_path: str = "paged"
+    # Experimental mx.compile of the fixed N==1 decode subgraph
+    # (shapeless=False); OFF by default (spec §5).
+    experimental_compile_decode: bool = False
 
     def validate(self) -> None:
         if self.backend not in ("mock", "mlx"):
@@ -88,6 +104,30 @@ class BrimConfig:
             raise ConfigError("heartbeat_seconds must be > 0")
         if self.shutdown_grace_seconds < 0:
             raise ConfigError("shutdown_grace_seconds must be >= 0")
+        # M1a validations (spec §5 + clarification 2).
+        if self.custom_cache_max_tokens < 1:
+            raise ConfigError("custom_cache_max_tokens must be >= 1")
+        if self.kv_page_size_tokens < 1:
+            raise ConfigError("kv_page_size_tokens must be >= 1")
+        if self.kv_group_size < 1:
+            raise ConfigError("kv_group_size must be >= 1")
+        if self.kv_attention_path not in ("paged", "reference"):
+            raise ConfigError(
+                "kv_attention_path must be 'paged' or 'reference', got "
+                f"{self.kv_attention_path!r}"
+            )
+        if (
+            self.custom_cache
+            and self.max_context_tokens > self.custom_cache_max_tokens
+        ):
+            # Clarification 2: fail at startup, never silently
+            # auto-raise the cache ceiling to cover the HTTP ceiling.
+            raise ConfigError(
+                "max_context_tokens "
+                f"({self.max_context_tokens}) must not exceed "
+                f"custom_cache_max_tokens ({self.custom_cache_max_tokens}) "
+                "when custom_cache is enabled"
+            )
 
     def apply_env(self, env: dict[str, str] | None = None) -> None:
         """Override fields from BRIM_* environment variables."""
@@ -144,4 +184,11 @@ SERVE_FLAGS: dict[str, str] = {
     "allow_multiple": "--allow-multiple",
     "heartbeat_seconds": "--heartbeat-seconds",
     "shutdown_grace_seconds": "--shutdown-grace-seconds",
+    # M1a (spec §5).
+    "custom_cache": "--custom-cache",
+    "custom_cache_max_tokens": "--custom-cache-max-tokens",
+    "kv_page_size_tokens": "--kv-page-size-tokens",
+    "kv_group_size": "--kv-group-size",
+    "kv_attention_path": "--kv-attention-path",
+    "experimental_compile_decode": "--experimental-compile-decode",
 }
