@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from typing import Literal, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import mlx.core as mx
 
@@ -142,6 +142,31 @@ def _page_kv_dense(ref: PageRef, *, group_size: int) -> tuple[mx.array, mx.array
     raise CacheLayoutError(f"unknown page storage {ref.storage!r}")
 
 
+def _validate_mask_shape(
+    mask: Any, *, n: int, total: int, where: str
+) -> None:
+    """Fail-fast mask contract check (Stage B fix 1 + 4).
+
+    ``mask`` must be ``None`` or a 2-D boolean array shaped exactly
+    ``[N, total]`` where ``total`` is the post-append total valid token
+    count across the attended pages (upstream ``make_mask`` builds
+    ``[N, offset + N]``). A mask shaped for a different N or a stale
+    offset previously surfaced as a cryptic ``broadcast_shapes``
+    ValueError (or silently clamped slices); now it fails loudly with
+    the expected shape before any MLX op runs. Pure-Python shape read:
+    safe to call on any object exposing ``.shape``/``ndim``.
+    """
+    if mask is None:
+        return
+    shape = tuple(getattr(mask, "shape", ()))
+    if len(shape) != 2 or shape != (n, total):
+        raise CacheLayoutError(
+            f"{where}: attention mask must have shape [{n}, {total}] "
+            f"(N x post-append total valid tokens), got {list(shape)}; "
+            "the mask was built against a different N or a stale offset"
+        )
+
+
 def paged_attention(
     queries: mx.array,
     view: PagedKVView,
@@ -220,6 +245,7 @@ def _dense_grouped_attention(
             f"num_query_heads {hq} not divisible by num_kv_heads {kv}"
         )
     group = hq // kv
+    _validate_mask_shape(mask, n=n, total=keys.shape[1], where="reference")
     out_dtype = queries.dtype
     q = queries.reshape(kv, group, n, dk).astype(mx.float32)
     k = keys.astype(mx.float32).transpose(0, 2, 1)  # [kv, dk, total]
@@ -259,6 +285,13 @@ def _online_softmax_attention(
             f"num_query_heads {hq} not divisible by num_kv_heads {kv_heads}"
         )
     group = hq // kv_heads
+    # Stage B fix 1 + 4: fail-fast mask contract check BEFORE any MLX op,
+    # so a stale/short mask raises CacheLayoutError instead of a cryptic
+    # broadcast_shapes ValueError deep in the page loop.
+    total_valid = sum(ref.valid_tokens for ref in pages)
+    _validate_mask_shape(
+        mask, n=n, total=total_valid, where="paged attention"
+    )
     out_dtype = queries.dtype
     q = queries.reshape(kv_heads, group, n, dk).astype(mx.float32)
 

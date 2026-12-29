@@ -132,12 +132,45 @@ class _BrimAttentionWrapper(nn.Module):
             )
 
     def __getattr__(self, name: str) -> Any:
+        """Recursion-safe delegation (Stage B fix 2).
+
+        Pinned mlx 0.33.0 ``nn.Module`` subclasses ``dict``: child modules
+        live as dict entries and ``Module.__setattr__`` probes
+        ``hasattr(self, key)`` BEFORE first storing a dict-valued
+        attribute. That probe fires this ``__getattr__`` with
+        ``name == "attention"`` while the attribute is not yet stored —
+        the naive ``getattr(self.attention, name)`` fallback then recursed
+        infinitely (RecursionError at wrapper construction on real MLX).
+
+        Rules that make this safe:
+
+        - never re-enter attribute lookup on ``self`` from inside
+          ``__getattr__`` (the delegate is resolved via a plain dict
+          read, not ``getattr``/``__getattribute__``);
+        - never delegate dunder/internal names (breaks copy/pickle/ipython
+          introspection contracts and can recurse via proxied protocols);
+        - if the delegate is not initialised, raise ``AttributeError``
+          — not RecursionError and not a silent None.
+        """
+        if not isinstance(name, str) or name.startswith("__"):
+            raise AttributeError(name)
         try:
-            return super().__getattr__(name)
+            return super().__getattr__(name)  # dict-backed leaf lookup
         except AttributeError:
-            # Delegate everything the upstream call body needs
-            # (projections, norms, rope, scale, head counts...).
-            return getattr(self.attention, name)
+            pass
+        # Plain dict reads: no re-entry into this __getattr__ (the dict
+        # lookup bypasses __getattribute__ entirely).
+        delegate = self.get("attention")
+        if delegate is None:
+            delegate = self.__dict__.get("attention")
+        if delegate is None:
+            raise AttributeError(
+                f"_BrimAttentionWrapper has no attribute {name!r} "
+                "(attention delegate not initialised)"
+            )
+        # Delegate everything the upstream call body needs (projections,
+        # norms, rope, scale, head counts...).
+        return getattr(delegate, name)
 
     def __call__(  # type: ignore[override]
         self,

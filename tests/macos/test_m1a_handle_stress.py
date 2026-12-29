@@ -233,7 +233,7 @@ def test_handle_stress_probe():
     rss_start = _rss_mb()
 
     prev_count = None
-    prev_pages = None
+    prev_signature = None
     for step in range(STEPS):
         scheduler.begin_decode_step()
         # Production pattern: async-eval the next token, its log-probs,
@@ -260,16 +260,30 @@ def test_handle_stress_probe():
         total_pages = sum(
             c.pages_full for c in caches if isinstance(c, BrimPagedKVCache)
         )
+        # Stage B fix 6: a full page freeze at the page boundary
+        # (tail -> full page, tails cleared) AND the lazy allocation of
+        # a fresh tail on the next append are BOTH deliberate state
+        # transitions that legitimately change the array count. The old
+        # check keyed only on ``pages_full`` and omitted tail pages, so
+        # the step right after a freeze (all 16 layers allocate fresh
+        # Page-1 tails: +48 arrays, e.g. 184 -> 232) failed as a false
+        # "no page allocation" growth. Track the (full, tail) pair: the
+        # array count may change only when that signature changes.
+        total_tail_pages = sum(
+            1 for c in caches
+            if isinstance(c, BrimPagedKVCache) and c.tail_tokens > 0
+        )
+        page_signature = (total_pages, total_tail_pages)
         count = len(cache_state_arrays(caches))
-        if prev_pages is not None and total_pages == prev_pages:
-            # State-array count constant between page allocations.
+        if prev_signature is not None and page_signature == prev_signature:
+            # State-array count constant between page/tail transitions.
             if prev_count is not None and count != prev_count:
                 pytest.fail(
                     f"state-array count changed ({prev_count} -> {count}) "
-                    f"without a page allocation at step {step}"
+                    f"without a page/tail allocation at step {step}"
                 )
         prev_count = count
-        prev_pages = total_pages
+        prev_signature = page_signature
         pages_seen.append(total_pages)
 
         if step % SAMPLE_EVERY == 0 and step >= WARMUP:

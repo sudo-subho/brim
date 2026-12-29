@@ -76,24 +76,30 @@ def toy_attention_layout(storage: str, *, group: int = 0) -> AttentionLayout:
 def dense_reference(queries, keys, values, *, scale, mask):
     """Plain dense grouped attention computed directly (independent of
     every brim code path): [1, Hq, N, dk] x [kv, T, dk] -> [1, Hq, N, dv].
+
+    Stage B fix 5: the old elementwise form kept a spurious leading axis
+    on ``q`` (``[1, kv, group, n, dk]``) against a right-aligned
+    ``[kv, 1, 1, total, dk]`` key tensor — right-aligned broadcasting
+    duplicated the kv axis (decode: a size-256 reshape target) and for
+    N>1 the ``n`` and ``total`` axes collided outright. GQA grouping is
+    expressed with explicit matmuls on clean 4-D tensors instead.
     """
     _, hq, n, dk = queries.shape
     kv, total, _ = keys.shape
     group = hq // kv
-    q = queries.astype(mx.float32).reshape(1, kv, group, n, dk)
-    k = keys.astype(mx.float32).reshape(kv, 1, 1, total, dk)
-    scores = (q * k).sum(axis=-1) * scale  # [1, kv, group, n, total]
+    q = queries.astype(mx.float32).reshape(kv, group, n, dk)
+    k = keys.astype(mx.float32).transpose(0, 2, 1)[:, None]  # [kv,1,dk,T]
+    scores = mx.matmul(q, k) * scale  # [kv, group, n, T]
     if mask is not None:
+        m = mx.broadcast_to(mask.astype(mx.bool_), (1, 1, n, total))
         scores = mx.where(
-            mx.broadcast_to(mask, (1, kv, group, n, total)),
-            scores,
-            mx.full(scores.shape, -mx.inf, dtype=mx.float32),
+            m, scores, mx.full(scores.shape, -mx.inf, dtype=mx.float32)
         )
     scores = scores - scores.max(axis=-1, keepdims=True)
     probs = mx.exp(scores)
     probs = probs / probs.sum(axis=-1, keepdims=True)
-    v = values.astype(mx.float32).reshape(kv, 1, 1, total, values.shape[-1])
-    out = (probs[..., None] * v).sum(axis=-2)  # [1, kv, group, n, dv]
+    v = values.astype(mx.float32)[:, None]  # [kv, 1, T, dv]
+    out = mx.matmul(probs, v)  # [kv, group, n, dv]
     return out.reshape(1, hq, n, values.shape[-1])
 
 
@@ -140,10 +146,15 @@ def test_decode_paged_matches_dense(storage, group):
                       layout.head_dim_k, layout.head_dim_v)
         )
     views = [cache.update_and_fetch(k, v) for k, v in input_chunks]
+    # Stage B fix 4: differential queries/outputs in float32. The fp16
+    # output cast makes a strict rtol=1e-4/atol=1e-5 check measure fp16
+    # quantization (8-10 ulp swings) instead of the algorithm; fp32 keeps
+    # the tolerance STRICT while testing the actual math. K/V stays fp16:
+    # the storage path under test.
     queries = mx.random.normal(
         (1, layout.num_query_heads, 1, layout.head_dim_k),
         key=mx.random.key(7),
-    ).astype(mx.float16)
+    ).astype(mx.float32)
     view = views[-1]
     out = paged_attention(
         queries, view, mask=None, scale=0.1,
@@ -171,10 +182,11 @@ def test_chunked_prefill_paged_matches_dense(storage, group):
                        layout.head_dim_k, layout.head_dim_v)
     view = cache.update_and_fetch(k1, v1)
     assert cache.offset == 13  # partial tail page: 13 - 8 = 5 tokens
+    # Stage B fix 4: float32 differential queries (see decode test note).
     queries = mx.random.normal(
         (1, layout.num_query_heads, 8, layout.head_dim_k),
         key=mx.random.key(11),
-    ).astype(mx.float16)
+    ).astype(mx.float32)
     out = paged_attention(
         queries, view, mask=mask, scale=0.2,
         storage=storage, group_size=group,
@@ -238,10 +250,17 @@ def test_paged_vs_reference_over_same_pages():
     # ([N, offset+N]) and used with the POST-append view, whose logical
     # keys are exactly 0..offset+N-1.
     mask = cache.make_mask(5)
+    # Stage B fix 4 (the flagged ~2.4e-4 fp16 failure): both paths were
+    # audited and are FP32 throughout with a single final cast to the
+    # queries' dtype; the observed deltas were fp16 output-rounding, not
+    # algorithm divergence. Per the review direction the differential
+    # now runs float32 queries/outputs WITHOUT weakening rtol=1e-4 /
+    # atol=1e-5: if fp32 still diverges on M5, that unmasks a real
+    # algorithmic bug worth chasing (not a tolerance to relax).
     queries = mx.random.normal(
         (1, layout.num_query_heads, 5, layout.head_dim_k),
         key=mx.random.key(13),
-    ).astype(mx.float16)
+    ).astype(mx.float32)
     k, v = random_kv(
         210, layout.num_kv_heads, 5,
         layout.head_dim_k, layout.head_dim_v,
@@ -296,11 +315,21 @@ def test_gqa_head_mapping_explicit():
     cache = BrimPagedKVCache(layout, page_size=4, max_tokens=4096)
     k0, v0 = random_kv(600, layout.num_kv_heads, 4, 8, 8)
     cache.update_and_fetch(k0, v0)
+    # Mask PRE-append: offset 4, N=2 -> [2, 6] over the POST-append
+    # logical keys 0..5. Stage B fix 1: the old test appended FOUR
+    # tokens against this mask (mask width 6 vs post-append 8), so the
+    # page-1 mask slice silently clamped to width 2 against page-1
+    # scores of width 4 and died in broadcast_shapes. The src GQA
+    # reshape (h -> h//group) was verified correct; the test now appends
+    # the 2 tokens the mask was built for, leaving a genuine partial
+    # page (2 of 4) — exactly the shape the broadcast bug hid.
     mask = cache.make_mask(2)
-    k1, v1 = random_kv(601, layout.num_kv_heads, 4, 8, 8)
+    assert mask is not None and mask.shape == (2, 6)
+    k1, v1 = random_kv(601, layout.num_kv_heads, 2, 8, 8)
     view = cache.update_and_fetch(k1, v1)
+    # Stage B fix 4: float32 differential queries (see decode test note).
     queries = mx.random.normal((1, 6, 2, 8), key=mx.random.key(19))
-    queries = queries.astype(mx.float16)
+    queries = queries.astype(mx.float32)
     out = paged_attention(
         queries, view, mask=mask, scale=0.3, storage="fp16", group_size=0,
     )
@@ -363,7 +392,16 @@ def test_gate_2_1_layout_matches_loaded_model(loaded_model):
         layers = getattr(model, "language_model", model).layers
         assert layout.num_layers == len(layers)
         for alayer in layout.attention_layers:
-            attn = layers[alayer.layer_index].self_attn
+            layer = layers[alayer.layer_index]
+            # Stage B fix 3: linear hybrid layers carry linear_attn
+            # (GatedDeltaNet) and NO self_attn; the derived indices must
+            # point at true full-attention layers.
+            assert not getattr(layer, "is_linear", False), (
+                f"derived attention index {alayer.layer_index} landed on "
+                "a linear (DeltaNet) layer"
+            )
+            attn = getattr(layer, "self_attn", None)
+            assert attn is not None
             assert attn.num_attention_heads == alayer.num_query_heads
             assert attn.num_key_value_heads == alayer.num_kv_heads
             assert attn.head_dim == alayer.head_dim_k == alayer.head_dim_v

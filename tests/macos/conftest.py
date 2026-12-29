@@ -68,10 +68,22 @@ def unwrap_attention(model) -> None:
     reference attention path: the outermost wrapper's path is the one
     the model executes, so the paged adapter is unwrapped before the
     reference adapter wraps the same weights.
+
+    Stage B fix 3: the pinned mlx_lm v0.32.2 qwen3_5 ``DecoderLayer``
+    sets ``self.linear_attn = GatedDeltaNet(...)`` on hybrid models and
+    has ``self_attn`` ONLY on full-attention layers (``is_linear``
+    False). The old ungated loop raised ``AttributeError:
+    'DecoderLayer' object has no attribute 'self_attn'`` on every
+    linear layer, killing gate 2.4/2.5 setup and every teardown. Linear
+    layers have nothing to unwrap; skip them.
     """
     layers = getattr(model, "language_model", model).layers
     for layer in layers:
-        current = layer.self_attn
+        if getattr(layer, "is_linear", False):
+            continue  # linear/DeltaNet layer: no self_attn to unwrap
+        current = getattr(layer, "self_attn", None)
+        if current is None:
+            continue
         inner = getattr(current, "attention", None)
         if inner is not None:
             layer.self_attn = inner
