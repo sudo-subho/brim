@@ -40,6 +40,19 @@ _REASON = macos_gate(env_var=TIER2_ENV, env_label="Tier 2")
 if _REASON:
     pytest.skip(_REASON, allow_module_level=True)
 
+# M5 TF32 (Stage B fix 2): MLX >= 0.30 defaults float32 ``mx.matmul`` on
+# the M5 Neural Accelerator (applegpu_g17g) to TF32 precision (~7e-4
+# relative error; ml-explore/mlx#3534), which made the Gate 2.4
+# paged-vs-reference differential drift ~2e-4 in float32 on M5 while
+# ``DeviceType.cpu`` passed 100%. These differential tests assert true
+# FP32 math, so TF32 is disabled for this module only, BEFORE the
+# first ``mlx.core`` import (MLX reads the flag before the default
+# device is created, which happens lazily at first use — after
+# collection, so this holds for full-suite runs too). Do NOT set
+# MLX_ENABLE_TF32=0 anywhere in ``src/brim/`` or ``benchmarks/``:
+# disabling NAX TF32 slows real M5 matmuls by ~5-13x.
+os.environ.setdefault("MLX_ENABLE_TF32", "0")
+
 import mlx.core as mx  # noqa: E402
 
 from brim.backends.mlx_cache import (  # noqa: E402

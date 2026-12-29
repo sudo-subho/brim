@@ -601,6 +601,22 @@ class DeltaNetLayerSnapshot:
     conv_shape: tuple[int, ...] | None
     recurrent_shape: tuple[int, ...] | None
 
+    @property
+    def arrays(self) -> tuple[mx.array, ...]:
+        """Non-None state, conv first, recurrent second.
+
+        The exact order and skip-``None`` contract of
+        ``BrimDeltaNetCache.state_arrays()`` (Stage B fix: snapshot
+        consumers iterate ``.arrays`` uniformly on both snapshot
+        types, like ``PagedLayerSnapshot.arrays``).
+        """
+        out: list[mx.array] = []
+        if self.conv is not None:
+            out.append(self.conv)
+        if self.recurrent is not None:
+            out.append(self.recurrent)
+        return tuple(out)
+
 
 # ---------------------------------------------------------------------------
 # BrimPagedKVCache

@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import ast
 import importlib
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "brim"
+REPO = Path(__file__).resolve().parents[1]
 
 # The ONLY sanctioned MLX import sites (spec §4).
 PERMITTED_MLX_FILES = {
@@ -178,8 +180,28 @@ def test_mlx_seam_modules_are_not_importable_here():
     # must fail to import on Debian. If they suddenly import cleanly,
     # either MLX appeared (fine, but the guard must be updated) or the
     # seam lost its MLX dependency.
-    try:
-        importlib.import_module("brim.backends.mlx_cache")
-    except ImportError:
-        return
-    pytest.skip("mlx is importable on this machine; Tier 2 owns these modules")
+    #
+    # Stage B fix 3: the import attempt runs in a clean SUBPROCESS. In
+    # the parent it succeeded on the macOS dev/Stage B machine (mlx
+    # installed), dragging real mlx into ``sys.modules`` for the rest
+    # of the run and failing the "mlx not in sys.modules" contracts in
+    # ``test_platform.py`` (plain ``uv run pytest`` must exit 0 on both
+    # Debian and macOS). The child isolates the probe everywhere.
+    code = (
+        "import importlib\n"
+        "try:\n"
+        "    importlib.import_module('brim.backends.mlx_cache')\n"
+        "except ImportError:\n"
+        "    print('absent')\n"
+        "else:\n"
+        "    print('importable')\n"
+    )
+    probe = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True, text=True, cwd=REPO,
+    )
+    assert probe.returncode == 0, probe.stderr
+    outcome = probe.stdout.strip()
+    if outcome == "importable":
+        pytest.skip("mlx is importable on this machine; Tier 2 owns these modules")
+    assert outcome == "absent", probe.stdout

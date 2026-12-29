@@ -20,6 +20,10 @@ This module manages its own seam-module hygiene: the three MLX seam
 modules are popped before each test (earlier Tier 1 files may have left
 them bound to a different fake) and dropped again after, so no test
 ever sees a seam module bound to this file's fake.
+
+Stage B round 2 adds the snapshot ``.arrays`` contract test (the M5
+snapshot-parity suite crashed on a missing ``DeltaNetLayerSnapshot
+.arrays``); the same fake-mlx seam import covers it.
 """
 
 from __future__ import annotations
@@ -233,3 +237,66 @@ def test_paged_attention_mask_contract_fails_fast(fake_mlx):
     import brim.backends.mlx_cache as real_module
 
     assert real_module.paged_attention is paged_attention
+
+
+# -- Stage B round 2, fix 1: snapshot .arrays contract -----------------------
+
+
+def test_snapshot_arrays_contract(fake_mlx):
+    """Both layer-snapshot types expose ``.arrays`` in the exact
+    ``state_arrays()`` order, so snapshot consumers can iterate them
+    uniformly (the M5 snapshot-parity suite was crashing with
+    ``AttributeError: 'DeltaNetLayerSnapshot' object has no attribute
+    'arrays'``).
+    """
+    from brim.backends.mlx_cache import (
+        DeltaNetLayerSnapshot,
+        PagedLayerSnapshot,
+    )
+
+    conv, rec = object(), object()
+
+    # DeltaNet: conv first, recurrent second, None members skipped —
+    # exactly BrimDeltaNetCache.state_arrays()'s enumeration order.
+    assert (
+        DeltaNetLayerSnapshot(
+            layer_index=3, offset=12, conv=conv, recurrent=rec,
+            conv_shape=(1,), recurrent_shape=(2,),
+        ).arrays
+        == (conv, rec)
+    )
+    assert (
+        DeltaNetLayerSnapshot(
+            layer_index=3, offset=12, conv=conv, recurrent=None,
+            conv_shape=(1,), recurrent_shape=None,
+        ).arrays
+        == (conv,)
+    )
+    assert (
+        DeltaNetLayerSnapshot(
+            layer_index=3, offset=12, conv=None, recurrent=rec,
+            conv_shape=None, recurrent_shape=(2,),
+        ).arrays
+        == (rec,)
+    )
+    assert (
+        DeltaNetLayerSnapshot(
+            layer_index=3, offset=12, conv=None, recurrent=None,
+            conv_shape=None, recurrent_shape=None,
+        ).arrays
+        == ()
+    )
+
+    # Paged: ``arrays`` is the flattened field that snapshot() fills
+    # from state_arrays() deep copies, in that same order; it stays a
+    # plain tuple passthrough parallel to ``names``.
+    a, b, c = object(), object(), object()
+    paged = PagedLayerSnapshot(
+        layer_index=0, storage="fp16", offset=8, tail_valid=3,
+        page_count=2, arrays=(a, b, c),
+        names=("n0", "n1", "n2"),
+        shapes=((1,), (1,), (1,)),
+        dtypes=("float16", "float16", "float16"),
+    )
+    assert paged.arrays == (a, b, c)
+    assert len(paged.arrays) == len(paged.names) == len(paged.shapes)
